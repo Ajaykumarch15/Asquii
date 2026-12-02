@@ -1,0 +1,253 @@
+/* Infinite canvas module */
+.canvas-page { display: flex; flex-direction: column; gap: 16px; }
+
+/* ---- canvas list ---- */
+.canvas-list-page { max-width: 1100px; }
+.canvas-list-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.canvas-list-title { display: flex; align-items: center; gap: 8px; font-size: 22px; font-weight: 600; color: var(--text-heading, #0f172a); margin: 0; }
+.canvas-list-sub { margin: 6px 0 0; font-size: 13px; color: var(--text-muted, #64748b); max-width: 640px; }
+
+.canvas-create {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px; border: 1px solid var(--border-default, #e2e8f0); border-radius: 12px; background: var(--bg-surface, #fff);
+}
+.canvas-create-icon { color: var(--text-muted, #64748b); flex-shrink: 0; }
+.canvas-create-input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; font-size: 14px; color: var(--text-heading, #0f172a); }
+.canvas-create-btn {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+  padding: 8px 14px; border-radius: 9px; border: none; cursor: pointer;
+  background: var(--brand-primary, #6855C5); color: #fff; font-size: 13px; font-weight: 600;
+}
+.canvas-create-btn:hover { filter: brightness(1.05); }
+
+.canvas-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 56px 16px; color: var(--text-muted, #64748b); font-size: 14px; border: 1px dashed var(--border-default, #e2e8f0); border-radius: 14px; }
+
+.canvas-grid-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
+.canvas-card { position: relative; border: 1px solid var(--border-default, #e2e8f0); border-radius: 14px; background: var(--bg-surface, #fff); overflow: hidden; }
+.canvas-card-open { display: flex; flex-direction: column; gap: 6px; width: 100%; text-align: left; padding: 16px; border: none; background: transparent; cursor: pointer; }
+.canvas-card-open:hover { background: var(--bg-hover, #f1f5f9); }
+.canvas-card-name { font-size: 14px; font-weight: 600; color: var(--text-heading, #0f172a); }
+.canvas-card-meta { font-size: 12px; color: var(--text-muted, #64748b); }
+.canvas-card-date { font-size: 11px; color: var(--text-muted, #94a3b8); }
+.canvas-card-delete {
+  position: absolute; top: 10px; right: 10px; display: grid; place-items: center;
+  width: 28px; height: 28px; border-radius: 8px; border: 1px solid transparent; background: transparent; cursor: pointer; color: var(--text-muted, #64748b);
+}
+.canvas-card-delete:hover { color: var(--danger, #dc2626); background: var(--bg-hover, #f1f5f9); }
+
+/* ---- open canvas header ---- */
+.canvas-page-header { display: flex; align-items: center; gap: 10px; }
+.canvas-back { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; border: 1px solid var(--border-default, #e2e8f0); background: var(--bg-surface, #fff); cursor: pointer; color: var(--text-heading, #0f172a); }
+.canvas-title-input { font-size: 16px; font-weight: 600; color: var(--text-heading, #0f172a); border: 1px solid transparent; border-radius: 8px; padding: 6px 8px; background: transparent; min-width: 0; flex: 0 1 320px; }
+.canvas-title-input:hover, .canvas-title-input:focus { border-color: var(--border-default, #e2e8f0); outline: none; background: var(--bg-surface, #fff); }
+.canvas-meta { font-size: 12px; color: var(--text-muted, #64748b); }
+.canvas-delete-btn { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 9px; border: 1px solid var(--border-default, #e2e8f0); background: var(--bg-surface, #fff); color: var(--danger, #dc2626); font-size: 12px; font-weight: 600; cursor: pointer; }
+.canvas-delete-btn:hover { background: var(--bg-hover, #f1f5f9); }
+
+/* ---- infinite canvas surface ---- */
+.canvas-shell { position: relative; display: flex; flex-direction: column; gap: 10px; }
+.canvas-surface {
+  position: relative; width: 100%; height: min(70vh, 760px); min-height: 420px;
+  border: 1px solid var(--border-default, #e2e8f0); border-radius: 14px; overflow: hidden;
+  background-color: var(--bg-page, #f8fafc); touch-action: none; cursor: grab;
+}
+.canvas-surface.canvas-panning { cursor: grabbing; }
+.canvas-grid {
+  background-image: radial-gradient(circle, var(--border-default, #d8dee9) 1px, transparent 1px);
+}
+.canvas-world { position: absolute; left: 0; top: 0; width: 0; height: 0; will-change: transform; }
+
+.canvas-node {
+  position: absolute; box-sizing: border-box; border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.14); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.10);
+  display: flex; flex-direction: column; padding: 8px; cursor: default;
+}
+.canvas-node-selected { border-color: var(--brand-primary, #6855C5); box-shadow: 0 0 0 2px var(--brand-primary, #6855C5), 0 4px 14px rgba(15, 23, 42, 0.14); }
+.canvas-node-dragging { cursor: grabbing; }
+.canvas-node-text { flex: 1; width: 100%; resize: none; border: none; outline: none; background: transparent; font-size: 13px; line-height: 1.45; color: #1e293b; font-family: inherit; }
+
+/* ---- toolbar ---- */
+.canvas-toolbar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  padding: 8px 10px; border: 1px solid var(--border-default, #e2e8f0); border-radius: 12px; background: var(--bg-surface, #fff);
+}
+.canvas-toolbar-sep { width: 1px; height: 20px; background: var(--border-default, #e2e8f0); margin: 0 4px; }
+.canvas-tool { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border-default, #e2e8f0); background: var(--bg-surface, #fff); cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text-heading, #0f172a); }
+.canvas-tool:hover { background: var(--bg-hover, #f1f5f9); }
+.canvas-tool:disabled { opacity: 0.4; cursor: not-allowed; }
+.canvas-tool-icon { padding: 6px 8px; }
+.canvas-tool-danger { color: var(--danger, #dc2626); }
+.canvas-zoom { min-width: 44px; text-align: center; font-size: 12px; color: var(--text-muted, #64748b); font-variant-numeric: tabular-nums; }
+.canvas-color-row { display: inline-flex; align-items: center; gap: 5px; }
+.canvas-color { width: 18px; height: 18px; border-radius: 50%; border: 1px solid rgba(15,23,42,0.2); cursor: pointer; padding: 0; }
+.canvas-color-active { outline: 2px solid var(--brand-primary, #6855C5); outline-offset: 1px; }
+
+.canvas-hint { font-size: 11px; color: var(--text-muted, #94a3b8); text-align: center; }
+
+/* ---- delete confirmation ---- */
+.canvas-confirm { position: absolute; inset: 0; z-index: 50; display: grid; place-items: center; background: rgba(15, 23, 42, 0.35); border-radius: inherit; padding: 16px; }
+.canvas-confirm-card { position: relative; width: 100%; max-width: 360px; background: var(--bg-surface, #fff); border-radius: 14px; padding: 20px; box-shadow: 0 12px 40px rgba(15,23,42,0.25); }
+.canvas-confirm-close { position: absolute; top: 10px; right: 10px; display: grid; place-items: center; width: 24px; height: 24px; border: none; background: transparent; cursor: pointer; color: var(--text-muted, #64748b); }
+.canvas-confirm-title { margin: 0 0 6px; font-size: 15px; font-weight: 600; color: var(--text-heading, #0f172a); }
+.canvas-confirm-text { margin: 0 0 16px; font-size: 13px; color: var(--text-muted, #64748b); }
+.canvas-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.canvas-confirm-cancel { padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border-default, #e2e8f0); background: var(--bg-surface, #fff); cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text-heading, #0f172a); }
+.canvas-confirm-delete { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 8px; border: none; background: var(--danger, #dc2626); color: #fff; cursor: pointer; font-size: 12px; font-weight: 600; }
+
+/* overlay should cover the whole page when on list view */
+.canvas-list-page .canvas-confirm { position: fixed; inset: 0; border-radius: 0; }
+
+/* ---- Phase 2: rich node types, palette, connectors ---- */
+.canvas-toolbar-group { display: inline-flex; align-items: center; gap: 4px; }
+.canvas-tool-active {
+  background: var(--brand-primary, #6855C5);
+  border-color: var(--brand-primary, #6855C5);
+  color: #fff;
+}
+.canvas-tool-active:hover { filter: brightness(1.05); background: var(--brand-primary, #6855C5); }
+.canvas-toolbar-actions { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+
+.canvas-image-url { display: inline-flex; align-items: center; gap: 4px; }
+.canvas-image-url input {
+  width: 190px; min-width: 0; padding: 6px 8px; font-size: 12px;
+  border: 1px solid var(--border-default, #e2e8f0); border-radius: 8px;
+  background: var(--bg-surface, #fff); color: var(--text-heading, #0f172a); outline: none;
+}
+.canvas-image-url input:focus { border-color: var(--brand-primary, #6855C5); }
+
+/* surface cursor while a drawing tool is armed */
+.canvas-surface.canvas-tool-armed { cursor: crosshair; }
+
+/* ---- per-type node bodies ---- */
+.canvas-node-text-plain {
+  border: none; outline: none; background: transparent; resize: none;
+  width: 100%; height: 100%; padding: 2px; font-family: inherit;
+  font-size: 15px; font-weight: 500; line-height: 1.4; color: #1e293b;
+}
+.canvas-node-text-shape {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  padding: 12%; box-sizing: border-box; border: none; outline: none;
+  background: transparent; resize: none; text-align: center; font-family: inherit;
+  font-size: 13px; line-height: 1.35; color: #1e293b;
+}
+.canvas-node-shape { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+
+.canvas-node-rectangle,
+.canvas-node-circle,
+.canvas-node-diamond,
+.canvas-node-triangle {
+  border: none; box-shadow: none; background: transparent; padding: 0; border-radius: 0;
+}
+.canvas-node-text { border: none; box-shadow: none; background: transparent; padding: 4px; border-radius: 4px; }
+.canvas-node-line { border: none; box-shadow: none; background: transparent; padding: 0; overflow: visible; }
+.canvas-node-line-svg { display: block; width: 100%; height: 100%; }
+.canvas-node-line line { stroke: #475569; stroke-width: 2; stroke-linecap: round; }
+
+.canvas-node-frame {
+  background: rgba(148, 163, 184, 0.06);
+  border: 1.5px solid rgba(100, 116, 139, 0.55);
+  box-shadow: none; border-radius: 6px; padding: 0;
+}
+.canvas-node-frame-body { display: flex; align-items: flex-start; width: 100%; height: 100%; padding: 6px; pointer-events: none; }
+.canvas-node-frame-label {
+  max-width: 100%; padding: 2px 6px; border-radius: 4px; background: var(--bg-surface, #fff);
+  font-size: 12px; font-weight: 600; color: #475569; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+
+.canvas-node-image { padding: 0; overflow: hidden; background: #fff; }
+.canvas-node-image-el { width: 100%; height: 100%; object-fit: cover; display: block; }
+.canvas-node-image-empty {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 6px; width: 100%; height: 100%; color: var(--text-muted, #94a3b8); font-size: 12px;
+}
+
+.canvas-node-hidden { opacity: 0.35; border-style: dashed !important; }
+.canvas-node-locked { cursor: not-allowed; }
+
+.canvas-node-badge {
+  position: absolute; top: 4px; right: 4px; display: grid; place-items: center;
+  width: 18px; height: 18px; border-radius: 4px; background: var(--bg-surface, #fff);
+  color: var(--text-muted, #64748b); box-shadow: 0 1px 3px rgba(15, 23, 42, 0.2);
+}
+.canvas-node-badge-hidden { color: #b45309; }
+
+/* ---- connectors ---- */
+.canvas-connectors {
+  position: absolute; left: 0; top: 0; width: 1px; height: 1px;
+  overflow: visible; pointer-events: none;
+}
+.canvas-connector-line {
+  fill: none; stroke: #475569; stroke-width: 2;
+  vector-effect: non-scaling-stroke; pointer-events: none;
+}
+.canvas-connector-selected .canvas-connector-line { stroke: var(--brand-primary, #6855C5); stroke-width: 2.5; }
+.canvas-connector-hit {
+  fill: none; stroke: transparent; stroke-width: 16;
+  vector-effect: non-scaling-stroke; pointer-events: stroke; cursor: pointer;
+}
+
+.canvas-marquee {
+  pointer-events: none; border-radius: 2px;
+  background: rgba(66, 153, 225, 0.28);
+  border: 1px solid rgba(66, 153, 225, 0.8);
+}
+
+/* Inline text editing: fields ignore the pointer until the node is double-clicked,
+   so a single click/drag anywhere on a node moves it. */
+.canvas-node { cursor: grab; }
+.canvas-node .canvas-node-text { pointer-events: none; }
+.canvas-node-editing { cursor: text; box-shadow: 0 0 0 2px var(--brand-primary, #6855C5); }
+.canvas-node-editing .canvas-node-text { pointer-events: auto; cursor: text; }
+
+/* ---- Phase 3: grouping, rotation, smart guides, minimap, export ---- */
+.canvas-group-box {
+  position: absolute; pointer-events: none;
+  border: 1.5px dashed rgba(104, 85, 197, 0.75);
+  border-radius: 12px;
+  background: rgba(104, 85, 197, 0.05);
+}
+
+.canvas-rotate-handle {
+  position: absolute; left: 50%;
+  display: grid; place-items: center;
+  border-radius: 50%; background: #fff;
+  color: var(--brand-primary, #6855C5);
+  border: 1.5px solid var(--brand-primary, #6855C5);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.25);
+  cursor: grab; z-index: 3; touch-action: none;
+  transform: translate(-50%, -50%);
+}
+.canvas-rotate-handle:active { cursor: grabbing; }
+
+.canvas-guide { position: absolute; pointer-events: none; z-index: 4; background: #ec4899; }
+.canvas-guide-v { top: 0; bottom: 0; width: 1px; }
+.canvas-guide-h { left: 0; right: 0; height: 1px; }
+
+.canvas-minimap {
+  position: absolute; right: 10px; bottom: 10px; z-index: 6;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid var(--border-default, #e2e8f0);
+  border-radius: 8px; overflow: hidden; cursor: pointer;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14);
+}
+.canvas-minimap-node {
+  position: absolute; border-radius: 1px;
+  background: rgba(100, 116, 139, 0.55);
+}
+.canvas-minimap-viewport {
+  position: absolute; border-radius: 2px;
+  border: 1.5px solid var(--brand-primary, #6855C5);
+  background: rgba(104, 85, 197, 0.12);
+}
+
+.canvas-notice {
+  position: absolute; left: 50%; bottom: 46px; transform: translateX(-50%);
+  z-index: 30; padding: 7px 14px; border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88); color: #fff;
+  font-size: 12px; font-weight: 600; pointer-events: none;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.25);
+}
+
+
+

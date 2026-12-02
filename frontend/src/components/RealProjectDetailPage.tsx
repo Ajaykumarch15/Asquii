@@ -64,6 +64,7 @@ import {
   type ApiTaskSubtask,
 } from "../lib/api/projects";
 import { workspaceApi, type ApiWorkspaceMember } from "../lib/api/workspace";
+import { RealCanvasPage } from "../modules/canvas/RealCanvasPage";
 import type { WorkspaceState } from "../lib/real/useRealWorkspaces";
 
 const projectStatusTone = { "In progress": "brand", "In review": "warning", Complete: "success" } as const;
@@ -96,15 +97,15 @@ function formatDay(value: string | null): string {
   return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleDateString("en", { month: "short", day: "numeric" });
 }
 
-type TabName = "Overview" | "Kanban" | "Tasks" | "Meetings" | "Resources" | "Members" | "Milestones" | "Settings";
-const TABS_BASE: TabName[] = ["Overview", "Kanban", "Tasks", "Meetings", "Resources", "Members", "Milestones"];
+type TabName = "Overview" | "Kanban" | "Tasks" | "Meetings" | "Resources" | "Canvas" | "Members" | "Milestones" | "Settings";
+const TABS_BASE: TabName[] = ["Overview", "Kanban", "Tasks", "Meetings", "Resources", "Canvas", "Members", "Milestones"];
 
 /**
  * Lowercase tab keys shared with the shell for sidebar navigation and
  * `#project/{projectId}/{tab}` deep links. Unknown keys fall back to overview.
  */
-export type RealProjectTab = "overview" | "kanban" | "tasks" | "meetings" | "resources" | "members" | "milestones" | "settings";
-export const REAL_PROJECT_TABS: RealProjectTab[] = ["overview", "kanban", "tasks", "meetings", "resources", "members", "milestones", "settings"];
+export type RealProjectTab = "overview" | "kanban" | "tasks" | "meetings" | "resources" | "canvas" | "members" | "milestones" | "settings";
+export const REAL_PROJECT_TABS: RealProjectTab[] = ["overview", "kanban", "tasks", "meetings", "resources", "canvas", "members", "milestones", "settings"];
 
 const TAB_NAME_BY_KEY = Object.fromEntries(TABS_BASE.concat("Settings").map(name => [name.toLowerCase(), name])) as Record<RealProjectTab, TabName>;
 
@@ -257,6 +258,8 @@ export function RealProjectDetailPage({ workspaceState, projectId, getAccessToke
               onError={text => { setActionError(text); setStatusNotice(null); }}
             />
           )}
+
+          {tab === "Canvas" && <RealCanvasPage workspaceId={workspace.id} projectId={projectId} getAccessToken={getAccessToken} />}
 
           {tab === "Members" && (
             <MembersPanel

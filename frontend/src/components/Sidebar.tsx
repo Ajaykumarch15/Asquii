@@ -1,13 +1,13 @@
-import { Activity, BriefcaseBusiness, ChevronsLeft, ChevronsRight, FolderKanban, LayoutDashboard, ListTodo, Milestone, Plus, Settings2, Users, Video, FolderOpen, X } from "lucide-react";
+import { Activity, BriefcaseBusiness, ChevronsLeft, ChevronsRight, FolderKanban, LayoutDashboard, ListTodo, Milestone, PenTool, Plus, Settings2, Users, Video, FolderOpen, X } from "lucide-react";
 import type { Project, Workspace } from "../model";
 import type { Scope } from "./AppShell";
 
 type SidebarProps = { scope: Scope; active: string; workspace: Workspace; workspaces: Workspace[]; projects: Project[]; project?: Project; mobileOpen: boolean; setMobileOpen: (open: boolean) => void; collapsed: boolean; setCollapsed: (update: (value: boolean) => boolean) => void; canAdmin: boolean; /** Real (signed-in) project scope: backend project tabs. */ projectNav?: boolean; onNavigate: (item: string) => void; onSelectWorkspace: (id: string) => void; onSelectProject: (id: string) => void; onCreateWorkspace: () => void };
 
 const workspaceNav = [{ label: "Overview", icon: LayoutDashboard }, { label: "Projects", icon: FolderKanban }, { label: "People", icon: Users }];
-const prototypeProjectNav = [{ label: "Overview", icon: LayoutDashboard }, { label: "People", icon: Users }, { label: "Kanban", icon: Activity }, { label: "Tasks", icon: ListTodo }, { label: "Meetings", icon: Video }, { label: "Resources", icon: FolderOpen }];
+const prototypeProjectNav = [{ label: "Overview", icon: LayoutDashboard }, { label: "People", icon: Users }, { label: "Kanban", icon: Activity }, { label: "Tasks", icon: ListTodo }, { label: "Meetings", icon: Video }, { label: "Resources", icon: FolderOpen }, { label: "Canvas", icon: PenTool }];
 /** Mirrors the backend's project tabs for the signed-in shell. */
-const realProjectNav = [{ label: "Overview", icon: LayoutDashboard }, { label: "Kanban", icon: Activity }, { label: "Tasks", icon: ListTodo }, { label: "Meetings", icon: Video }, { label: "Resources", icon: FolderOpen }, { label: "Members", icon: Users }, { label: "Milestones", icon: Milestone }];
+const realProjectNav = [{ label: "Overview", icon: LayoutDashboard }, { label: "Kanban", icon: Activity }, { label: "Tasks", icon: ListTodo }, { label: "Meetings", icon: Video }, { label: "Resources", icon: FolderOpen }, { label: "Canvas", icon: PenTool }, { label: "Members", icon: Users }, { label: "Milestones", icon: Milestone }];
 
 export function Sidebar({ scope, active, workspace, workspaces, projects, project, mobileOpen, setMobileOpen, collapsed, setCollapsed, canAdmin, projectNav, onNavigate, onSelectWorkspace, onSelectProject, onCreateWorkspace }: SidebarProps) {
   const navItems = scope === "workspace" ? workspaceNav : projectNav ? realProjectNav : prototypeProjectNav;

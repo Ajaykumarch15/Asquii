@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Header } from "./Header";
 import { Sidebar } from "./Sidebar";
-import { Activity, ArrowRight, Bell, BriefcaseBusiness, CalendarDays, ChevronDown, ChevronsLeft, ChevronsRight, CornerDownLeft, FolderKanban, LayoutDashboard, ListTodo, Menu, Milestone, Moon, Plus, Search, Settings2, Sun, UserRound, Users, Video, FolderOpen, X } from "lucide-react";
+import { Activity, ArrowRight, Bell, BriefcaseBusiness, CalendarDays, ChevronDown, ChevronsLeft, ChevronsRight, CornerDownLeft, FolderKanban, LayoutDashboard, ListTodo, Menu, Milestone, Moon, PenTool, Plus, Search, Settings2, Sun, UserRound, Users, Video, FolderOpen, X } from "lucide-react";
 import type { Person, Project, Task, Workspace, WorkspaceRole } from "../model";
 
 export type Scope = "workspace" | "project";
@@ -89,12 +89,14 @@ export function AppShell({ scope, active, onNavigate, workspace, workspaces, pro
       addPage("Go to tasks", "Project task list", () => navigate("Tasks"), <ListTodo size={14} />);
       addPage("Go to meetings", "Project meeting schedule", () => navigate("Meetings"), <Video size={14} />);
       addPage("Go to resources", "Project library", () => navigate("Resources"), <FolderOpen size={14} />);
+      addPage("Go to canvas", "Project infinite canvases", () => navigate("Canvas"), <PenTool size={14} />);
       if (projectNav) {
         addPage("Go to members", "Project team and roles", () => navigate("Members"), <Users size={14} />);
         addPage("Go to milestones", "Project target dates", () => navigate("Milestones"), <Milestone size={14} />);
       }
       addPage("Back to workspace overview", workspace.name, () => navigate("Workspace overview"), <BriefcaseBusiness size={14} />);
     }
+    addPage("Create canvas", "Adds a new infinite canvas", () => navigate("Canvas"), <PenTool size={14} />);
     if (onCreateProject) addPage("Create project", "Adds a project to this workspace", onCreateProject, <Plus size={14} />);
     if (onCreateTask) addPage("Create task", "Adds a task to this project", onCreateTask, <Plus size={14} />);
     if (onCreateMeeting) addPage("Schedule meeting", "Books a meeting in this project", onCreateMeeting, <Plus size={14} />);
