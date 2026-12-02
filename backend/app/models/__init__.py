@@ -2,6 +2,7 @@
 
 from app.database.base import Base
 from app.models.activity_log import ActivityLog
+from app.models.canvas import Canvas, CanvasNode
 from app.models.meeting import Meeting, MeetingAttendee
 from app.models.milestone import Milestone
 from app.models.profile import Profile
@@ -16,6 +17,8 @@ from app.models.workspace_member import WorkspaceMember
 __all__ = [
     "ActivityLog",
     "Base",
+    "Canvas",
+    "CanvasNode",
     "Meeting",
     "MeetingAttendee",
     "Milestone",

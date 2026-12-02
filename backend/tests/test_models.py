@@ -22,6 +22,8 @@ EXPECTED_TABLES = {
     "resources",
     "user_resource_preferences",
     "activity_logs",
+    "canvases",
+    "canvas_nodes",
 }
 
 
