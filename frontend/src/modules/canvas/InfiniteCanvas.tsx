@@ -28,10 +28,12 @@ import {
   Map as MapIcon,
   Minus,
   MousePointer2,
+  PenLine,
   Plus,
   RotateCcw,
   RotateCw,
   SendToBack,
+  Spline,
   Square,
   StickyNote,
   Trash2,
@@ -39,8 +41,10 @@ import {
   Type,
   Ungroup,
   Unlock,
+  Waypoints,
 } from "lucide-react";
 import { downloadCanvasJson, downloadCanvasPng } from "./exporter";
+import { ConnectorPanel } from "./ConnectorPanel";
 import {
   clampZoom,
   createId,
@@ -58,6 +62,50 @@ import {
   type CanvasNodeType,
   type CanvasViewport,
 } from "./model";
+import {
+  SIDE_ANCHORS,
+  anchorToWorld,
+  arrowhead,
+  dashArray,
+  distance,
+  nearestOnPoints,
+  pointInsideShape,
+  rotateAround,
+  rotateVector,
+  shapeKindForNodeType,
+  unrotateAround,
+  type Anchor,
+  type ArrowKind,
+  type LineCap,
+  type LineType,
+  type Point,
+} from "./geometry";
+import {
+  applyNodeDeletion,
+  attachmentAt,
+  attachEndpoint,
+  bakePathRotation,
+  defaultArrows,
+  defaultStyle,
+  detachEndpoint,
+  facingAnchor,
+  getConnectorData,
+  isConnectableNode,
+  isPathNode,
+  nodeBox,
+  normalizeConnectorData,
+  remapPathReferences,
+  resolvePath,
+  scalePathData,
+  syncPathBBox,
+  translatePathData,
+  withConnectorData,
+  type ConnectorData,
+  type ConnectorEndpoint,
+  type Routing,
+  type ResolvedPath,
+} from "./connectors";
+import { commitHistory, emptyHistory, redoHistory, undoHistory, MAX_HISTORY, type History } from "./history";
 
 type Props = {
   canvas: Canvas;
@@ -70,6 +118,38 @@ const ZOOM_STEP = 1.15;
 
 type ResizeHandle = "tl" | "tc" | "tr" | "ml" | "mr" | "bl" | "bc" | "br";
 
+/** Tools that draw path (line/connector) nodes instead of placing shapes. */
+export type PathDrawTool = "line" | "arrow" | "connector" | "curved" | "elbow" | "freeform";
+export type ToolId = CanvasNodeType | PathDrawTool | "select";
+
+const PATH_DRAW_TOOLS: Record<PathDrawTool, { routing: Routing; nodeType: "line" | "connector"; endArrow: ArrowKind }> = {
+  line: { routing: "straight", nodeType: "line", endArrow: "none" },
+  arrow: { routing: "straight", nodeType: "line", endArrow: "triangle" },
+  connector: { routing: "straight", nodeType: "connector", endArrow: "triangle" },
+  curved: { routing: "curved", nodeType: "connector", endArrow: "triangle" },
+  elbow: { routing: "elbow", nodeType: "connector", endArrow: "triangle" },
+  freeform: { routing: "freeform", nodeType: "connector", endArrow: "triangle" },
+};
+
+/** Tool hint copy shown in the bottom bar (falls back to node type labels). */
+const TOOL_LABELS: Record<string, string> = {
+  select: "Select",
+  line: "Line",
+  arrow: "Arrow",
+  connector: "Connector",
+  curved: "Curved connector",
+  elbow: "Elbow connector",
+  freeform: "Freeform connector",
+  note: "Sticky note",
+  text: "Text",
+  rectangle: "Rectangle",
+  circle: "Ellipse",
+  diamond: "Diamond",
+  triangle: "Triangle",
+  image: "Image",
+  frame: "Frame",
+};
+
 const RESIZE_HANDLES: ResizeHandle[] = ["tl", "tc", "tr", "ml", "mr", "bl", "bc", "br"];
 const HANDLE_SIZE = 8;
 const ROTATE_HANDLE_OFFSET = 30;
@@ -77,20 +157,53 @@ const ROTATE_HANDLE_SIZE = 18;
 const MIN_NODE_WIDTH = 20;
 const MIN_NODE_HEIGHT = 20;
 const MAX_NODE_DIMENSION = 2000;
-const MAX_HISTORY = 50;
 const SNAP_THRESHOLD_PX = 6;
+/** Screen-constant radius (world units) in which a pointer snaps to a shape. */
+const ATTACH_SNAP_PX = 28;
+/** Diameter (screen px) of the attachment anchors revealed while drawing. */
+const ATTACH_DOT_SIZE = 12;
+/** Minimum world-space drag before a draw gesture creates real geometry. */
+const MIN_DRAW_DISTANCE = 6;
+/** Coalescing window for style/slider edits so a drag is one history entry. */
+const EDIT_COALESCE_MS = 900;
 
 type GuideLines = { vertical: number[]; horizontal: number[] };
 const EMPTY_GUIDES: GuideLines = { vertical: [], horizontal: [] };
+
+/** An in-progress edit of one handle on a path (line/connector) node. */
+type PathGesture = {
+  kind: "body" | "endpoint" | "waypoint" | "control" | "label";
+  nodeId: string;
+  /** Endpoint side, waypoint index, or control index depending on `kind`. */
+  index: number;
+  side: "source" | "target" | null;
+  startSurface: Point;
+  startPointer: Point;
+  /** Stored (pre-rotation) geometry captured at gesture start. */
+  raw: ResolvedPath["raw"] | null;
+  controlOffsets: Point[][];
+  labelOffset: Point;
+  labelPoint: Point;
+  startNodes: CanvasNode[];
+  wasSelected: boolean;
+  moved: boolean;
+  pointerId: number;
+};
 
 /** All ids belonging to the same group as `node` (itself if ungrouped). */
 function groupMemberIds(nodes: CanvasNode[], node: CanvasNode): string[] {
   const groupId = typeof node.data.groupId === "string" ? node.data.groupId : null;
   if (!groupId) return [node.id];
   const ids = nodes
-    .filter(n => n.type !== "connector" && n.data.groupId === groupId)
+    .filter(n => !isPathNode(n) && n.data.groupId === groupId)
     .map(n => n.id);
   return ids.length > 0 ? ids : [node.id];
+}
+
+/** A path whose both endpoints are glued to shapes — dragging it is a no-op. */
+function isFullyAttachedPath(node: CanvasNode): boolean {
+  const data = getConnectorData(node);
+  return Boolean(data.source?.nodeId && data.target?.nodeId);
 }
 
 type SnapResult = { dx: number; dy: number; guides: GuideLines };
@@ -114,7 +227,7 @@ function computeSnap(
   const threshold = SNAP_THRESHOLD_PX / zoom;
   const snapshotIds = new Set(snapshot.map(n => n.id));
   const others = allNodes.filter(
-    n => n.type !== "connector" && n.visible !== false && !snapshotIds.has(n.id),
+    n => !isPathNode(n) && n.visible !== false && !snapshotIds.has(n.id),
   );
 
   const left = primary.x + dx;
@@ -179,25 +292,6 @@ function nodeCenter(node: CanvasNode): { x: number; y: number } {
 }
 
 /**
- * Point where the ray from `from`'s centre toward `to`'s centre leaves
- * `from`'s bounding box. Used to anchor connector arrows on node edges rather
- * than drawing them through the node bodies.
- */
-function edgeAnchor(from: CanvasNode, to: CanvasNode): { x: number; y: number } {
-  const c = nodeCenter(from);
-  const t = nodeCenter(to);
-  const dx = t.x - c.x;
-  const dy = t.y - c.y;
-  if (dx === 0 && dy === 0) return c;
-  const halfW = Math.max(from.width, 1) / 2;
-  const halfH = Math.max(from.height, 1) / 2;
-  const scaleX = dx !== 0 ? halfW / Math.abs(dx) : Number.POSITIVE_INFINITY;
-  const scaleY = dy !== 0 ? halfH / Math.abs(dy) : Number.POSITIVE_INFINITY;
-  const scale = Math.min(scaleX, scaleY);
-  return { x: c.x + dx * scale, y: c.y + dy * scale };
-}
-
-/**
  * Position a resize handle relative to its node's box. Sizes are divided by the
  * viewport zoom so the affordance stays a constant size on screen, while the
  * node itself lives in (scaled) world units.
@@ -248,13 +342,16 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
   // Clipboard: copied/cut nodes with offset
   const [clipboardNodes, setClipboardNodes] = useState<CanvasNode[]>([]);
   // Active drawing tool; "select" is the default pointer mode.
-  const [activeTool, setActiveTool] = useState<CanvasNodeType | "select">("select");
+  const [activeTool, setActiveTool] = useState<ToolId>("select");
   // Hidden nodes are only shown while this is on, so they stay recoverable.
   const [showHidden, setShowHidden] = useState(false);
   // Draft for the image URL field shown when a single image node is selected.
   const [imageUrlDraft, setImageUrlDraft] = useState("");
   // Node currently in inline text-edit mode (double-click to enter).
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
+  // Connector label currently being edited inline (double-click to enter).
+  const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
+  const [labelDraft, setLabelDraft] = useState("");
   // Smart-guide lines (world coordinates) shown while dragging.
   const [guides, setGuides] = useState<GuideLines>(EMPTY_GUIDES);
   // Snapping is on by default; Alt temporarily disables it during a drag.
@@ -276,6 +373,14 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
   } | null>(null);
   const rotationStartNodesRef = useRef<CanvasNode[] | null>(null);
 
+  /* --------------------- path editing state --------------------- */
+  /** Fresh resolutions of every path node, refreshed each render. */
+  const resolvedByIdRef = useRef<Map<string, ResolvedPath>>(new Map());
+  /** In-progress edit of one endpoint / waypoint / control point / label. */
+  const pathGesture = useRef<PathGesture | null>(null);
+  /** Press info for a path body (a click-without-drag inserts a bend point). */
+  const pathBodyPressRef = useRef<{ nodeId: string; wasSelected: boolean; world: Point } | null>(null);
+
   /* ---------------------------- history --------------------------- */
   // `history` is a stack of committed node snapshots; its last entry is always
   // the state currently displayed. `historyIndex` points at that entry.
@@ -283,11 +388,10 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
   // pattern change and drag/resize frames can bypass it.
   const nodesRef = useRef<CanvasNode[]>(nodes);
   nodesRef.current = nodes;
-  const historyRef = useRef<CanvasNode[][]>([]);
-  const historyIndexRef = useRef(-1);
+  const historyRef = useRef<History<CanvasNode[]>>(emptyHistory<CanvasNode[]>());
   // Node state at the start of the in-progress drag/resize (one commit per gesture).
   const dragStartNodesRef = useRef<CanvasNode[] | null>(null);
-  // Coalesce a run of keystrokes in the same note into one history entry.
+  // Coalesce a run of keystrokes/sliders in the same target into one history entry.
   const lastTextEditRef = useRef<{ id: string; at: number; stamp: number } | null>(null);
 
   /** Apply nodes without touching history (used for drag/resize frames). */
@@ -301,38 +405,44 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
 
   /** Commit one history entry transitioning `previous` → `next`. */
   const recordTransition = useCallback((previous: CanvasNode[], next: CanvasNode[]) => {
-    const current = historyRef.current;
-    const idx = historyIndexRef.current;
-    // On the first commit seed the stack with the pre-change baseline.
-    const base = idx < 0 ? [previous] : current.slice(0, idx + 1);
-    let nextHistory = base.concat(next);
-    if (nextHistory.length > MAX_HISTORY) {
-      nextHistory = nextHistory.slice(nextHistory.length - MAX_HISTORY);
-    }
-    historyRef.current = nextHistory;
-    historyIndexRef.current = nextHistory.length - 1;
+    historyRef.current = commitHistory(historyRef.current, previous, next, MAX_HISTORY);
   }, []);
 
   // Undo: step back one committed state.
   const undo = useCallback(() => {
-    const idx = historyIndexRef.current;
-    if (idx <= 0) return;
-    historyIndexRef.current = idx - 1;
-    applyNodesRaw(historyRef.current[idx - 1]);
+    const next = undoHistory(historyRef.current);
+    if (next === historyRef.current) return;
+    historyRef.current = next;
+    applyNodesRaw(next.stack[next.index]);
   }, [applyNodesRaw]);
 
   // Redo: step forward one committed state.
   const redo = useCallback(() => {
-    const idx = historyIndexRef.current;
-    if (idx < 0 || idx >= historyRef.current.length - 1) return;
-    historyIndexRef.current = idx + 1;
-    applyNodesRaw(historyRef.current[idx + 1]);
+    const next = redoHistory(historyRef.current);
+    if (next === historyRef.current) return;
+    historyRef.current = next;
+    applyNodesRaw(next.stack[next.index]);
   }, [applyNodesRaw]);
 
   // Clear selection if all selected nodes disappear.
   useEffect(() => {
     if (selectedNodeIds.size > 0 && !nodes.some(n => selectedNodeIds.has(n.id))) setSelectedNodeIds(new Set());
   }, [nodes, selectedNodeIds]);
+
+  // Keep each path node's box aligned with its resolved geometry so selection
+  // outlines, marquee hits, snapping and export bounds all stay correct.
+  // This is bookkeeping, never a history entry.
+  useEffect(() => {
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    let changed = false;
+    const next = nodes.map(n => {
+      if (!isPathNode(n)) return n;
+      const synced = syncPathBBox(n, resolvePath(n, byId));
+      if (synced !== n) changed = true;
+      return synced;
+    });
+    if (changed) applyNodesRaw(next);
+  }, [nodes, applyNodesRaw]);
 
   // Seed the image-URL field whenever a single image node becomes selected.
   const selectedIdsKey = [...selectedNodeIds].sort().join(",");
@@ -370,21 +480,76 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     [recordTransition, applyNodesRaw],
   );
 
+  /**
+   * Apply a node mutation as exactly one history entry while coalescing rapid
+   * repeats under the same key (typing runs, slider drags) into the entry
+   * opened by the first change of that run.
+   */
+  const mutateNodes = useCallback(
+    (key: string, apply: (prev: CanvasNode[]) => CanvasNode[]) => {
+      const prev = nodesRef.current;
+      const resolved = apply(prev);
+      if (resolved === prev) return;
+      const now = Date.now();
+      const last = lastTextEditRef.current;
+      const continuing =
+        last !== null &&
+        last.id === key &&
+        now - last.at < EDIT_COALESCE_MS &&
+        last.stamp === historyRef.current.stack.length;
+      if (continuing) {
+        applyNodesRaw(resolved);
+      } else {
+        recordTransition(prev, resolved);
+        applyNodesRaw(resolved);
+      }
+      lastTextEditRef.current = { id: key, at: now, stamp: historyRef.current.stack.length };
+    },
+    [applyNodesRaw, recordTransition],
+  );
+
+  /**
+   * Client coordinates of the surface's *content* origin (its scroll position
+   * subtracted). Panning never scrolls the surface — it moves the viewport
+   * transform — but focus-scrolling (e.g. editing a label input) can nudge
+   * `scrollLeft/scrollTop`, so every conversion must subtract them or drags
+   * compute offsets against a shifted origin.
+   */
+  const surfaceOrigin = () => {
+    const el = surfaceRef.current;
+    const rect = el?.getBoundingClientRect();
+    return {
+      left: (rect?.left ?? 0) - (el?.scrollLeft ?? 0),
+      top: (rect?.top ?? 0) - (el?.scrollTop ?? 0),
+    };
+  };
+
   const clientToWorld = useCallback((clientX: number, clientY: number) => {
-    const rect = surfaceRef.current?.getBoundingClientRect();
-    const left = rect?.left ?? 0;
-    const top = rect?.top ?? 0;
+    const { left, top } = surfaceOrigin();
     const vp = vpRef.current;
     return screenToWorld(vp, clientX - left, clientY - top);
+  }, []);
+
+  // The surface is an overflow container whose content moves via the viewport
+  // transform — it must never actually scroll (focus-driven scroll-into-view,
+  // e.g. while editing a label, could otherwise shift the world visually
+  // while every coordinate calculation still assumes scroll offset 0).
+  useEffect(() => {
+    const el = surfaceRef.current;
+    if (!el) return;
+    const reset = () => {
+      if (el.scrollLeft !== 0 || el.scrollTop !== 0) el.scrollTo(0, 0);
+    };
+    reset();
+    el.addEventListener("scroll", reset, { passive: true });
+    return () => el.removeEventListener("scroll", reset);
   }, []);
 
   /* ----------------------------- zoom ----------------------------- */
 
   const zoomAt = useCallback(
     (clientX: number, clientY: number, factor: number) => {
-      const rect = surfaceRef.current?.getBoundingClientRect();
-      const baseX = rect?.left ?? 0;
-      const baseY = rect?.top ?? 0;
+      const { left: baseX, top: baseY } = surfaceOrigin();
       setViewport(prev => {
         const wx = (clientX - baseX - prev.x) / prev.zoom;
         const wy = (clientY - baseY - prev.y) / prev.zoom;
@@ -478,8 +643,8 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
 
   /** Client coordinates → coordinates relative to the surface element. */
   const surfacePoint = (clientX: number, clientY: number) => {
-    const rect = surfaceRef.current?.getBoundingClientRect();
-    return { x: clientX - (rect?.left ?? 0), y: clientY - (rect?.top ?? 0) };
+    const { left, top } = surfaceOrigin();
+    return { x: clientX - left, y: clientY - top };
   };
 
   /** Pointer capture can fail if the pointer already ended; never let it break a gesture. */
@@ -496,17 +661,22 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
 
     setEditingNodeId(null);
 
-    // A shape/text tool is armed: the next background click drops that node.
+    // A shape/text/path tool is armed: the next background press starts it.
     if (activeTool !== "select") {
       event.preventDefault();
       const { x, y } = clientToWorld(event.clientX, event.clientY);
-      createNodeAt(activeTool, x, y);
+      if (isPathDrawTool(activeTool)) {
+        beginDraw(event, { x, y });
+        return;
+      }
+      createNodeAt(activeTool as CanvasNodeType, x, y);
       lastToolPlacementRef.current = Date.now();
       setActiveTool("select");
       return;
     }
 
     setSelectedNodeIds(new Set());
+    setEditingLabelId(null);
     const start = surfacePoint(event.clientX, event.clientY);
 
     // Shift+drag on empty canvas draws a marquee; plain drag pans.
@@ -524,10 +694,25 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
   };
 
   const onSurfacePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (pathGesture.current) {
+      handlePathGestureMove(event);
+      return;
+    }
     if (marqueeStartRef.current) {
       setMarquee({ start: marqueeStartRef.current, end: surfacePoint(event.clientX, event.clientY) });
       return;
     }
+    if (drawRef.current) {
+      handleDrawMove(event);
+      return;
+    }
+    // Hover feedback while a path tool is armed: reveal attachment anchors.
+    if (isPathDrawTool(activeTool)) {
+      const target = findAttachTarget(clientToWorld(event.clientX, event.clientY));
+      setHoveredShape(target?.nodeId ?? null);
+      return;
+    }
+    if (hoveredShapeIdRef.current) setHoveredShape(null);
     const pan = panState.current;
     if (!pan) return;
     const dx = event.clientX - pan.startX;
@@ -535,8 +720,16 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     setViewport(prev => ({ ...prev, x: pan.origX + dx, y: pan.origY + dy }));
   };
 
-  /** End either a pan or a marquee gesture on pointer-up/cancel. */
+  /** End a pan, marquee, handle or path-draw gesture on pointer-up/cancel. */
   const endSurfaceGesture = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (pathGesture.current) {
+      handlePathGestureEnd(event);
+      return;
+    }
+    if (drawRef.current) {
+      finishDraw(event);
+      return;
+    }
     const marqueeStart = marqueeStartRef.current;
     if (marqueeStart) {
       marqueeStartRef.current = null;
@@ -549,7 +742,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
       if (right - left > 2 && bottom - top > 2) {
         const vp = vpRef.current;
         const ids = nodesRef.current
-          .filter(n => n.type !== "connector" && n.visible !== false)
+          .filter(n => n.visible !== false)
           .filter(n => {
             const sx = n.x * vp.zoom + vp.x;
             const sy = n.y * vp.zoom + vp.y;
@@ -597,6 +790,399 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     [createNodeAt],
   );
 
+  /* --------------------- path drawing gestures --------------------- */
+
+  const isPathDrawTool = (tool: ToolId): tool is PathDrawTool =>
+    typeof tool === "string" && tool in PATH_DRAW_TOOLS;
+
+  type AttachTarget = { nodeId: string; anchor: Anchor; position: Point } | null;
+
+  type DrawState = {
+    tool: PathDrawTool;
+    pointerId: number;
+    /** Pointer position (surface px) at press — click vs. drag test. */
+    startSurface: Point;
+    startWorld: Point;
+    startPoint: Point;
+    startAttach: AttachTarget;
+    current: Point;
+    target: AttachTarget;
+    /** Extra vertices collected by the freeform tool. */
+    points: Point[];
+    moved: boolean;
+  };
+
+  const drawRef = useRef<DrawState | null>(null);
+  const [drawPreview, setDrawPreview] = useState<DrawState | null>(null);
+  /** Connectable node the pointer is currently hovering while a path tool is armed. */
+  const [hoveredShapeId, setHoveredShapeId] = useState<string | null>(null);
+  const hoveredShapeIdRef = useRef<string | null>(null);
+
+  /**
+   * Resolve the shape the pointer should attach to: a shape containing the
+   * point wins (topmost), otherwise the nearest side anchor within reach.
+   */
+  const findAttachTarget = (world: Point, excludeId?: string): AttachTarget => {
+    const threshold = ATTACH_SNAP_PX / vpRef.current.zoom;
+    let inside: AttachTarget = null;
+    let insideZ = -Infinity;
+    let near: AttachTarget = null;
+    let nearDist = Number.POSITIVE_INFINITY;
+    for (const n of nodesRef.current) {
+      if (n.id === excludeId || n.visible === false || n.locked) continue;
+      if (!isConnectableNode(n)) continue;
+      const hit = attachmentAt(n, world, threshold);
+      if (!hit) continue;
+      const target: AttachTarget = {
+        nodeId: n.id,
+        anchor: hit.anchor,
+        position: anchorToWorld(nodeBox(n), hit.anchor, n.rotation),
+      };
+      if (pointInsideShape(shapeKindForNodeType(n.type), nodeBox(n), world, n.rotation)) {
+        if (n.z_index >= insideZ) {
+          insideZ = n.z_index;
+          inside = target;
+        }
+      } else if (hit.distance < nearDist) {
+        nearDist = hit.distance;
+        near = target;
+      }
+    }
+    return inside ?? near;
+  };
+
+  const setHoveredShape = (id: string | null) => {
+    if (hoveredShapeIdRef.current === id) return;
+    hoveredShapeIdRef.current = id;
+    setHoveredShapeId(id);
+  };
+
+  /** Start a draw gesture (armed path tool, from background, a shape or a handle). */
+  const beginDraw = (event: React.PointerEvent, world: Point, explicit?: AttachTarget) => {
+    const tool = activeTool;
+    if (!isPathDrawTool(tool)) return;
+    const startAttach = explicit ?? findAttachTarget(world);
+    const startSurface = surfacePoint(event.clientX, event.clientY);
+    const state: DrawState = {
+      tool,
+      pointerId: event.pointerId,
+      startSurface,
+      startWorld: world,
+      startPoint: startAttach ? startAttach.position : world,
+      startAttach,
+      current: world,
+      target: null,
+      points: [],
+      moved: false,
+    };
+    drawRef.current = state;
+    setDrawPreview({ ...state });
+    if (surfaceRef.current) safeCapture(surfaceRef.current, event.pointerId);
+  };
+
+  const handleDrawMove = (event: React.PointerEvent) => {
+    const draw = drawRef.current;
+    if (!draw) return;
+    const world = clientToWorld(event.clientX, event.clientY);
+    const surface = surfacePoint(event.clientX, event.clientY);
+    if (Math.hypot(surface.x - draw.startSurface.x, surface.y - draw.startSurface.y) > 4) {
+      draw.moved = true;
+    }
+    draw.target = findAttachTarget(world, draw.startAttach?.nodeId);
+    if (draw.tool === "freeform" && draw.moved) {
+      const anchor = draw.points.length ? draw.points[draw.points.length - 1] : draw.startPoint;
+      if (distance(anchor, world) * vpRef.current.zoom > MIN_DRAW_DISTANCE) {
+        draw.points.push(world);
+      }
+      draw.current = world;
+    } else {
+      draw.current = world;
+    }
+    setDrawPreview({ ...draw });
+  };
+
+  /** Build a path node from a finished gesture and commit it (one history entry). */
+  const createPathNode = (
+    tool: PathDrawTool,
+    start: Point,
+    startAttach: AttachTarget,
+    end: Point,
+    endAttach: AttachTarget,
+    extra: Point[],
+  ): CanvasNode => {
+    const cfg = PATH_DRAW_TOOLS[tool];
+    const data: ConnectorData = {
+      routing: cfg.routing,
+      points: extra,
+      source: startAttach
+        ? { nodeId: startAttach.nodeId, anchor: startAttach.anchor, position: startAttach.position }
+        : { nodeId: null, anchor: null, position: start },
+      target: endAttach
+        ? { nodeId: endAttach.nodeId, anchor: endAttach.anchor, position: endAttach.position }
+        : { nodeId: null, anchor: null, position: end },
+      style: defaultStyle(),
+      arrows: defaultArrows(cfg.endArrow),
+      elbowDirection: "h",
+      smooth: false,
+    };
+    const blank = createNodeOfType(cfg.nodeType, 0, 0, { z_index: nextZIndex(), color: "gray" });
+    const node = withConnectorData(blank, data);
+    const byId = new Map(nodesRef.current.map(n => [n.id, n]));
+    byId.set(node.id, node);
+    return syncPathBBox(node, resolvePath(node, byId));
+  };
+
+  const finishDraw = (event: React.PointerEvent) => {
+    const draw = drawRef.current;
+    if (!draw) return;
+    drawRef.current = null;
+    setDrawPreview(null);
+    setHoveredShape(null);
+    if (surfaceRef.current) {
+      try { surfaceRef.current.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+    }
+
+    const world = clientToWorld(event.clientX, event.clientY);
+    const target = draw.target ?? findAttachTarget(world, draw.startAttach?.nodeId);
+
+    let start = draw.startPoint;
+    let startAttach = draw.startAttach;
+    let end: Point;
+    let endAttach: AttachTarget = null;
+    let extra: Point[] = [];
+
+    if (draw.moved) {
+      end = target ? target.position : world;
+      endAttach = target;
+      extra = draw.tool === "freeform" ? draw.points : [];
+    } else {
+      // Plain click: place a default-length segment centred on the press.
+      const size = NODE_DEFAULT_SIZE.line;
+      start = { x: draw.startPoint.x - size.width / 2, y: draw.startPoint.y };
+      end = { x: start.x + size.width, y: start.y };
+      startAttach = null;
+      endAttach = null;
+      extra = [];
+    }
+
+    const node = createPathNode(draw.tool, start, startAttach, end, endAttach, extra);
+    setNodes(prev => [...prev, node]);
+    setSelectedNodeIds(new Set([node.id]));
+  };
+
+  /* ---------------------- path handle gestures ---------------------- */
+
+  /** World → stored (pre-rotation) coordinates for a path's render frame. */
+  const toRawPoint = (raw: ResolvedPath["raw"], p: Point): Point =>
+    raw.rotation && raw.center ? unrotateAround(p, raw.center, raw.rotation) : p;
+
+  const beginPathHandle = (
+    event: React.PointerEvent,
+    node: CanvasNode,
+    kind: PathGesture["kind"],
+    index: number,
+    side: "source" | "target" | null,
+  ) => {
+    if (event.button !== 0) return;
+    const resolved = resolvedByIdRef.current.get(node.id);
+    if (!resolved) return;
+    event.stopPropagation();
+    setEditingNodeId(null);
+    setEditingLabelId(null);
+
+    const before = nodesRef.current;
+    let raw = resolved.raw;
+    let controls = resolved.controlOffsets.map(seg => seg.map(p => ({ ...p })));
+    if (kind !== "label" && node.rotation && raw.center) {
+      // Baking keeps handle edits in plain world coordinates for this gesture.
+      const pivot = raw.center;
+      const deg = raw.rotation;
+      const rp = (p: Point): Point => rotateAround(p, pivot, deg);
+      const baked = bakePathRotation(node, resolved);
+      applyNodesRaw(before.map(n => (n.id === node.id ? baked : n)));
+      raw = {
+        start: rp(raw.start),
+        end: rp(raw.end),
+        waypoints: raw.waypoints.map(rp),
+        rotation: 0,
+        center: null,
+      };
+      controls = controls.map(seg => seg.map(p => rotateVector(p, deg)));
+    }
+
+    const world = clientToWorld(event.clientX, event.clientY);
+    pathGesture.current = {
+      kind,
+      nodeId: node.id,
+      index,
+      side,
+      startSurface: surfacePoint(event.clientX, event.clientY),
+      startPointer: toRawPoint(raw, world),
+      raw,
+      controlOffsets: controls,
+      labelOffset: resolved.data.label
+        ? { x: resolved.data.label.offsetX, y: resolved.data.label.offsetY }
+        : { x: 0, y: 0 },
+      labelPoint: resolved.labelPoint,
+      startNodes: before,
+      wasSelected: selectedNodeIds.has(node.id),
+      moved: false,
+      pointerId: event.pointerId,
+    };
+    if (!selectedNodeIds.has(node.id)) setSelectedNodeIds(new Set([node.id]));
+    if (surfaceRef.current) safeCapture(surfaceRef.current, event.pointerId);
+  };
+
+  const handlePathGestureMove = (event: React.PointerEvent) => {
+    const g = pathGesture.current;
+    if (!g) return;
+    const world = clientToWorld(event.clientX, event.clientY);
+    const surface = surfacePoint(event.clientX, event.clientY);
+    if (Math.hypot(surface.x - g.startSurface.x, surface.y - g.startSurface.y) > 3) g.moved = true;
+
+    const raw = g.raw;
+    if (!raw) return;
+    const now = toRawPoint(raw, world);
+
+    // Label drags offset the label from its anchor point along the path.
+    if (g.kind === "label") {
+      applyNodesRaw(
+        nodesRef.current.map(n => {
+          if (n.id !== g.nodeId) return n;
+          const data = getConnectorData(n);
+          if (!data.label) return n;
+          return withConnectorData(n, {
+            ...data,
+            label: {
+              ...data.label,
+              offsetX: world.x - g.labelPoint.x,
+              offsetY: world.y - g.labelPoint.y,
+            },
+          });
+        }),
+      );
+      return;
+    }
+
+    if (g.kind === "body") {
+      const dx = now.x - g.startPointer.x;
+      const dy = now.y - g.startPointer.y;
+      applyNodesRaw(
+        nodesRef.current.map(n =>
+          n.id === g.nodeId ? translatePathData(n, dx, dy) : n,
+        ),
+      );
+      return;
+    }
+
+    // Endpoints re-attach when released over a connectable shape.
+    const current = nodesRef.current.find(n => n.id === g.nodeId);
+    const currentData = current ? getConnectorData(current) : null;
+    const exclude =
+      g.side === "source"
+        ? currentData?.target?.nodeId ?? undefined
+        : currentData?.source?.nodeId ?? undefined;
+    const target = g.kind === "endpoint" && g.side ? findAttachTarget(world, exclude) : null;
+
+    applyNodesRaw(
+      nodesRef.current.map(n => {
+        if (n.id !== g.nodeId) return n;
+        const data = getConnectorData(n);
+
+        if (g.kind === "endpoint" && g.side) {
+          const endpoint: ConnectorEndpoint = target
+            ? { nodeId: target.nodeId, anchor: target.anchor, position: target.position }
+            : { nodeId: null, anchor: null, position: now };
+          return withConnectorData(n, { ...data, [g.side]: endpoint });
+        }
+
+        if (g.kind === "waypoint") {
+          return withConnectorData(n, {
+            ...data,
+            points: data.points.map((p, i) => (i === g.index ? now : p)),
+          });
+        }
+
+        if (g.kind === "control") {
+          const offsets = g.controlOffsets.map(seg => seg.map(p => ({ ...p })));
+          const segIndex = Math.floor(g.index / 2);
+          const which = g.index % 2;
+          const chain = [raw.start, ...raw.waypoints, raw.end];
+          const anchorPoint = which === 0 ? chain[segIndex] : chain[segIndex + 1];
+          if (anchorPoint && offsets[segIndex]) {
+            offsets[segIndex][which] = { x: now.x - anchorPoint.x, y: now.y - anchorPoint.y };
+          }
+          return withConnectorData(n, { ...data, controls: offsets.flat() });
+        }
+
+        return n;
+      }),
+    );
+  };
+
+  /** Commit one history entry for a finished handle gesture. */
+  const handlePathGestureEnd = (event: React.PointerEvent) => {
+    const g = pathGesture.current;
+    if (!g) return;
+    pathGesture.current = null;
+    if (surfaceRef.current) {
+      try { surfaceRef.current.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+    }
+    // `startNodes` predates both the gesture and any rotation bake, so the
+    // whole interaction lands in exactly one history entry.
+    if (nodesRef.current !== g.startNodes) recordTransition(g.startNodes, nodesRef.current);
+  };
+
+  /**
+   * Insert a bend point on the anchor interval that contains `world`.
+   * `boundaries` maps each anchor to its nearest sample, so this works for
+   * straight, curved, elbow and freeform routings alike.
+   */
+  const insertWaypointAt = (nodeId: string, world: Point) => {
+    const resolved = resolvedByIdRef.current.get(nodeId);
+    const node = nodesRef.current.find(n => n.id === nodeId);
+    if (!resolved || !node || resolved.boundaries.length < 2) return;
+    const nearest = nearestOnPoints(resolved.samples, world);
+    let segment = 0;
+    for (let i = 0; i < resolved.boundaries.length - 1; i++) {
+      if (nearest.index >= resolved.boundaries[i]) segment = i;
+    }
+    const rawPoint = toRawPoint(resolved.raw, nearest.point);
+    updateConnectorData(nodeId, data => {
+      const points = [...data.points];
+      points.splice(Math.min(segment, points.length), 0, rawPoint);
+      return { ...data, points };
+    });
+  };
+
+  const removeWaypointAt = (event: React.MouseEvent, nodeId: string, index: number) => {
+    event.stopPropagation();
+    updateConnectorData(nodeId, data => ({
+      ...data,
+      points: data.points.filter((_, i) => i !== index),
+    }));
+  };
+
+  /* ------------------------- connector labels ------------------------- */
+
+  const beginLabelEdit = (node: CanvasNode) => {
+    const data = getConnectorData(node);
+    if (!data.label) return;
+    setLabelDraft(data.label.text);
+    setEditingLabelId(node.id);
+  };
+
+  const commitLabelEdit = (nodeId: string) => {
+    const draft = labelDraft;
+    setEditingLabelId(prev => (prev === nodeId ? null : prev));
+    updateConnectorData(nodeId, data => {
+      if (!data.label) return data;
+      const text = draft.trim();
+      return text ? { ...data, label: { ...data.label, text } } : { ...data, label: undefined };
+    });
+  };
+
+
   const onSurfaceDoubleClick = (event: React.MouseEvent<HTMLDivElement>) => {
     // While a drawing tool is armed, double-click must not also drop a note.
     if (activeTool !== "select") return;
@@ -610,16 +1196,41 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
   /* -------------------------- node drag --------------------------- */
 
   const nodeDrag = useRef<{ id: string; startX: number; startY: number; origX: number; origY: number; pointerId: number } | null>(null);
+  // Offset already applied to path geometry during the current drag.
+  const dragAppliedDeltaRef = useRef({ dx: 0, dy: 0 });
   // Nodes (and their original positions) captured at pointer-down so each
   // pointer-move offsets from the origin instead of accumulating drift.
   const dragSelectionSnapshotRef = useRef<CanvasNode[]>([]);
 
-  const onNodePointerDown = (event: React.PointerEvent<HTMLDivElement>, node: CanvasNode) => {
+  const onNodePointerDown = (event: React.PointerEvent, node: CanvasNode) => {
     if (event.button !== 0) return;
     if (editingNodeId !== node.id) setEditingNodeId(null);
     const target = event.target as HTMLElement;
     if (target.tagName === "TEXTAREA" || target.closest("button")) return;
     event.stopPropagation();
+
+    // Armed path tool: pressing a shape starts a connector from it (before the
+    // locked/drag logic, so locked shapes are still valid connection targets).
+    if (isPathDrawTool(activeTool)) {
+      const world = clientToWorld(event.clientX, event.clientY);
+      if (isPathNode(node)) {
+        beginDraw(event, world);
+        return;
+      }
+      const hit = attachmentAt(node, world, ATTACH_SNAP_PX / vpRef.current.zoom);
+      beginDraw(
+        event,
+        world,
+        hit
+          ? {
+              nodeId: node.id,
+              anchor: hit.anchor,
+              position: anchorToWorld(nodeBox(node), hit.anchor, node.rotation),
+            }
+          : undefined,
+      );
+      return;
+    }
     const isShift = event.shiftKey;
     const isCtrl = event.metaKey || event.ctrlKey;
     // If node is locked, don't start drag/resize but still handle selection.
@@ -644,9 +1255,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     const screenNodeY = node.y * vp.zoom + vp.y;
     const screenNodeW = node.width * vp.zoom;
     const screenNodeH = node.height * vp.zoom;
-    const rect = surfaceRef.current?.getBoundingClientRect();
-    const left = rect?.left ?? 0;
-    const top = rect?.top ?? 0;
+    const { left, top } = surfaceOrigin();
     const ptrRelX = event.clientX - left - screenNodeX;
     const ptrRelY = event.clientY - top - screenNodeY;
     const nearX = HANDLE_SIZE; // px hit target
@@ -659,9 +1268,22 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     else if (Math.abs(ptrRelX - screenNodeW / 2) < nearX && ptrRelY >= screenNodeH - nearX) handle = "bc";
     else if (ptrRelX < nearX && Math.abs(ptrRelY - screenNodeH / 2) < nearX) handle = "ml";
     else if (ptrRelX >= screenNodeW - nearX && Math.abs(ptrRelY - screenNodeH / 2) < nearX) handle = "mr";
+    // Path nodes have no resize frame: their geometry is edited via handles.
+    if (isPathNode(node)) handle = null;
+
+    // Remember the press so a click-without-drag on a selected path can insert
+    // a bend point instead of doing nothing.
+    pathBodyPressRef.current = isPathNode(node)
+      ? {
+          nodeId: node.id,
+          wasSelected: selectedNodeIds.has(node.id),
+          world: clientToWorld(event.clientX, event.clientY),
+        }
+      : null;
 
     const startDrag = () => {
       dragStartNodesRef.current = nodesRef.current;
+      dragAppliedDeltaRef.current = { dx: 0, dy: 0 };
       nodeDrag.current = { id: node.id, startX: event.clientX, startY: event.clientY, origX: node.x, origY: node.y, pointerId: event.pointerId };
       setDraggingNodeId(node.id);
       safeCapture(event.currentTarget, event.pointerId);
@@ -704,7 +1326,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     startDrag();
   };
 
-  const onNodePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+  const onNodePointerMove = (event: React.PointerEvent) => {
     const drag = nodeDrag.current;
     if (!drag) return;
     const zoom = vpRef.current.zoom;
@@ -756,10 +1378,24 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     }
     setGuides(nextGuides);
     const origin = new Map(snapshot.map(n => [n.id, { x: n.x, y: n.y }]));
+    // Path nodes translate their stored geometry, so apply the *step* between
+    // frames rather than an absolute offset (shapes stay absolute).
+    const applied = dragAppliedDeltaRef.current;
+    const stepX = dx - applied.dx;
+    const stepY = dy - applied.dy;
+    const fullyAttached = new Set(
+      snapshot.filter(n => isPathNode(n) && isFullyAttachedPath(n)).map(n => n.id),
+    );
     applyNodesRaw(nodesRef.current.map(n => {
       const o = origin.get(n.id);
-      return o ? { ...n, x: o.x + dx, y: o.y + dy } : n;
+      if (!o) return n;
+      if (isPathNode(n)) {
+        if (fullyAttached.has(n.id) || (stepX === 0 && stepY === 0)) return n;
+        return translatePathData(n, stepX, stepY);
+      }
+      return { ...n, x: o.x + dx, y: o.y + dy };
     }));
+    dragAppliedDeltaRef.current = { dx, dy };
   };
 
   const resizeHandleCursor = (handle: ResizeHandle): string => {
@@ -771,7 +1407,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     return cursors[handle] || "default";
   };
 
-  const endNodeDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+  const endNodeDrag = (event: React.PointerEvent) => {
     const drag = nodeDrag.current;
     if (!drag) return;
     const hadResize = resizeHandle !== null;
@@ -782,6 +1418,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     }
     dragStartNodesRef.current = null;
     nodeDrag.current = null;
+    dragAppliedDeltaRef.current = { dx: 0, dy: 0 };
     setResizeHandle(null);
     dragSelectionSnapshotRef.current = [];
     setGuides(EMPTY_GUIDES);
@@ -792,6 +1429,12 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     // After resize, ensure selection remains on the resized node.
     if (hadResize && resizeStartNode) {
       setSelectedNodeIds(new Set([resizeStartNode.id]));
+    }
+    // A click-without-drag on an already-selected path adds a bend point.
+    const press = pathBodyPressRef.current;
+    pathBodyPressRef.current = null;
+    if (press && !moved && !hadResize && press.wasSelected) {
+      insertWaypointAt(press.nodeId, press.world);
     }
   };
 
@@ -854,41 +1497,49 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     (id: string, patch: Partial<CanvasNode>) => {
       const keys = Object.keys(patch);
       const isTextOnly = keys.length === 1 && keys[0] === "text";
-      const now = Date.now();
       if (isTextOnly) {
-        const last = lastTextEditRef.current;
-        // Coalesce a continuous typing run in the same note into one entry.
-        // `stamp` is the history depth at the previous keystroke; if another
-        // commit happened in between, this starts a fresh entry.
-        const continuing = last !== null
-          && last.id === id
-          && now - last.at < 1000
-          && last.stamp === historyRef.current.length;
-        if (continuing) {
-          applyNodesRaw(nodesRef.current.map(n => (n.id === id ? { ...n, ...patch } : n)));
-        } else {
-          setNodes(prev => prev.map(n => (n.id === id ? { ...n, ...patch } : n)));
-        }
-        lastTextEditRef.current = { id, at: now, stamp: historyRef.current.length };
+        // Continuous typing in the same node collapses into one history entry.
+        mutateNodes(`text:${id}`, prev => prev.map(n => (n.id === id ? { ...n, ...patch } : n)));
         return;
       }
       setNodes(prev => prev.map(n => (n.id === id ? { ...n, ...patch } : n)));
     },
-    [applyNodesRaw, setNodes],
+    [mutateNodes, setNodes],
+  );
+
+  /** Rewrite one node's connector payload (used by the properties panel). */
+  const updateConnectorData = useCallback(
+    (id: string, edit: (data: ConnectorData) => ConnectorData) => {
+      mutateNodes(`connector:${id}`, prev =>
+        prev.map(n => {
+          if (n.id !== id) return n;
+          return withConnectorData(n, edit(getConnectorData(n)));
+        }),
+      );
+    },
+    [mutateNodes],
   );
 
   /* ---------------------- node actions ---------------------------- */
 
-  /** Clone nodes with fresh ids, remapping connector endpoints when both ends move. */
+  /**
+   * Clone nodes with fresh ids. Connections whose two endpoints are both in
+   * the copied set follow the clones; connections to nodes outside it keep
+   * pointing at the originals.
+   */
   const cloneNodes = useCallback((source: CanvasNode[], dx: number, dy: number): CanvasNode[] => {
     const idMap = new Map(source.map(n => [n.id, createId(n.type === "note" ? "note" : n.type)]));
     return source.map(n => {
-      const data = { ...n.data };
-      if (n.type === "connector") {
-        if (typeof data.from === "string") data.from = idMap.get(data.from) ?? data.from;
-        if (typeof data.to === "string") data.to = idMap.get(data.to) ?? data.to;
-      }
-      return { ...n, id: idMap.get(n.id)!, x: n.x + dx, y: n.y + dy, data };
+      const cloned: CanvasNode = {
+        ...n,
+        id: idMap.get(n.id)!,
+        x: n.x + dx,
+        y: n.y + dy,
+        data: { ...n.data },
+      };
+      // Shift stored path geometry alongside the node box.
+      const shifted = isPathNode(cloned) ? translatePathData(cloned, dx, dy) : cloned;
+      return remapPathReferences(shifted, idMap);
     });
   }, []);
 
@@ -924,10 +1575,19 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
   const movableSelection = useCallback(
     () =>
       nodesRef.current.filter(
-        n => selectedNodeIds.has(n.id) && !n.locked && n.type !== "connector" && n.visible !== false,
+        n => selectedNodeIds.has(n.id) && !n.locked && n.visible !== false,
       ),
     [selectedNodeIds],
   );
+
+  /** Path nodes are stored as geometry, so they shift rather than jump. */
+  const moveNodeTo = (n: CanvasNode, x: number, y: number): CanvasNode => {
+    const dx = x - n.x;
+    const dy = y - n.y;
+    if (!dx && !dy) return n;
+    if (isPathNode(n)) return translatePathData(n, dx, dy);
+    return { ...n, x, y };
+  };
 
   const alignSelection = useCallback(
     (axis: "left" | "centerX" | "right" | "top" | "centerY" | "bottom") => {
@@ -944,12 +1604,12 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
         prev.map(n => {
           if (!ids.has(n.id)) return n;
           switch (axis) {
-            case "left": return { ...n, x: minX };
-            case "right": return { ...n, x: maxX - n.width };
-            case "centerX": return { ...n, x: centerX - n.width / 2 };
-            case "top": return { ...n, y: minY };
-            case "bottom": return { ...n, y: maxY - n.height };
-            case "centerY": return { ...n, y: centerY - n.height / 2 };
+            case "left": return moveNodeTo(n, minX, n.y);
+            case "right": return moveNodeTo(n, maxX - n.width, n.y);
+            case "centerX": return moveNodeTo(n, centerX - n.width / 2, n.y);
+            case "top": return moveNodeTo(n, n.x, minY);
+            case "bottom": return moveNodeTo(n, n.x, maxY - n.height);
+            case "centerY": return moveNodeTo(n, n.x, centerY - n.height / 2);
           }
           return n;
         }),
@@ -990,7 +1650,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
           const pos = positions.get(n.id);
           if (!pos) return n;
           changed = true;
-          return { ...n, ...pos };
+          return moveNodeTo(n, pos.x ?? n.x, pos.y ?? n.y);
         });
         return changed ? next : prev;
       });
@@ -1002,7 +1662,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
 
   const groupSelection = useCallback(() => {
     const selection = nodesRef.current.filter(
-      n => selectedNodeIds.has(n.id) && n.type !== "connector" && !n.locked,
+      n => selectedNodeIds.has(n.id) && !isPathNode(n) && !n.locked,
     );
     if (selection.length < 2) return;
     const groupId = createId("group");
@@ -1029,19 +1689,41 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
   }, [selectedNodeIds, setNodes]);
 
   const connectSelectedNodes = useCallback(() => {
-    const selected = nodesRef.current.filter(n => selectedNodeIds.has(n.id) && n.type !== "connector");
+    const selected = nodesRef.current.filter(n => selectedNodeIds.has(n.id) && !isPathNode(n));
     if (selected.length !== 2) return;
     const [from, to] = selected;
-    const a = nodeCenter(from);
-    const b = nodeCenter(to);
-    const connector = createNodeOfType("connector", (a.x + b.x) / 2, (a.y + b.y) / 2, {
+    const fromCenter = nodeCenter(from);
+    const toCenter = nodeCenter(to);
+    const sourceAnchor = facingAnchor(from, toCenter);
+    const targetAnchor = facingAnchor(to, fromCenter);
+    const blank = createNodeOfType("connector", 0, 0, {
       width: 1,
       height: 1,
       z_index: nextZIndex(),
       color: "gray",
-      data: { from: from.id, to: to.id },
     });
-    setNodes(prev => [...prev, connector]);
+    const data: ConnectorData = {
+      routing: "straight",
+      points: [],
+      source: {
+        nodeId: from.id,
+        anchor: sourceAnchor,
+        position: anchorToWorld(nodeBox(from), sourceAnchor, from.rotation),
+      },
+      target: {
+        nodeId: to.id,
+        anchor: targetAnchor,
+        position: anchorToWorld(nodeBox(to), targetAnchor, to.rotation),
+      },
+      style: defaultStyle(),
+      arrows: defaultArrows("triangle"),
+      elbowDirection: "h",
+      smooth: false,
+    };
+    const connector = withConnectorData(blank, data);
+    const byId = new Map(nodesRef.current.map(n => [n.id, n]));
+    byId.set(connector.id, connector);
+    setNodes(prev => [...prev, syncPathBBox(connector, resolvePath(connector, byId))]);
     setSelectedNodeIds(new Set([connector.id]));
   }, [nextZIndex, selectedNodeIds, setNodes]);
 
@@ -1091,18 +1773,32 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
       const mod = event.ctrlKey || event.metaKey;
       if (!mod) {
         if (event.key === "Escape") {
+          if (drawRef.current) {
+            // Cancel an in-progress draw instead of dropping the tool.
+            drawRef.current = null;
+            setDrawPreview(null);
+            setHoveredShape(null);
+            return;
+          }
           setActiveTool("select");
           setSelectedNodeIds(new Set());
+          setEditingLabelId(null);
           return;
         }
-        const toolShortcuts: Record<string, CanvasNodeType | "select"> = {
+        const toolShortcuts: Record<string, ToolId> = {
           v: "select",
           n: "note",
           t: "text",
           r: "rectangle",
           o: "circle",
           d: "diamond",
+          g: "triangle",
           l: "line",
+          a: "arrow",
+          c: "connector",
+          s: "curved",
+          e: "elbow",
+          p: "freeform",
           f: "frame",
           i: "image",
         };
@@ -1114,7 +1810,8 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
         if ((event.key === "Delete" || event.key === "Backspace") && selectedNodeIds.size > 0) {
           event.preventDefault();
           const ids = new Set(selectedNodeIds);
-          setNodes(prev => prev.filter(n => !ids.has(n.id)));
+          // Deleting a node detaches connectors referencing it (never deletes them).
+          setNodes(prev => applyNodeDeletion(prev, ids));
           setSelectedNodeIds(new Set());
         }
         return;
@@ -1157,7 +1854,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
         event.preventDefault();
         setClipboardNodes(selected);
         const ids = new Set(selected.map(n => n.id));
-        setNodes(prev => prev.filter(n => !ids.has(n.id)));
+        setNodes(prev => applyNodeDeletion(prev, ids));
         setSelectedNodeIds(new Set());
         return;
       }
@@ -1188,17 +1885,26 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
   const zoomPercent = Math.round(viewport.zoom * 100);
   const selectedNodes = nodes.filter(n => selectedNodeIds.has(n.id));
   const singleSelected = selectedNodes.length === 1 ? selectedNodes[0] : null;
-  const canConnect = selectedNodes.filter(n => n.type !== "connector").length === 2;
+  const canConnect = selectedNodes.filter(n => !isPathNode(n)).length === 2;
   const hiddenCount = nodes.filter(n => n.visible === false).length;
   // Respect stored layering: lower z_index renders first (behind).
   const orderedNodes = [...nodes].sort((a, b) => a.z_index - b.z_index);
+  // Resolve every path's geometry once per render; gesture handlers read this
+  // through the ref so they always see the latest frame.
+  const nodeById = new Map(orderedNodes.map(n => [n.id, n]));
+  const resolvedById = new Map<string, ResolvedPath>();
+  for (const n of orderedNodes) {
+    if (isPathNode(n)) resolvedById.set(n.id, resolvePath(n, nodeById));
+  }
+  resolvedByIdRef.current = resolvedById;
   const colorableTypes = new Set<CanvasNodeType>(["note", "text", "rectangle", "circle", "diamond", "triangle", "frame"]);
 
-  // Arrange / grouping affordances (connectors and locked nodes never move).
-  const movableSelected = selectedNodes.filter(n => n.type !== "connector" && !n.locked);
+  // Arrange / grouping affordances (locked and hidden nodes never move).
+  const movableSelected = selectedNodes.filter(n => !n.locked && n.visible !== false);
+  const groupableSelected = movableSelected.filter(n => !isPathNode(n));
   const canAlign = movableSelected.length >= 2;
   const canDistribute = movableSelected.length >= 3;
-  const canGroup = canAlign;
+  const canGroup = groupableSelected.length >= 2;
   const canUngroup = selectedNodes.some(n => typeof n.data.groupId === "string");
 
   // Dashed outlines drawn around groups whose members are currently selected.
@@ -1206,7 +1912,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
   {
     const byGroup = new Map<string, CanvasNode[]>();
     for (const n of orderedNodes) {
-      if (n.type === "connector" || n.visible === false) continue;
+      if (isPathNode(n) || n.visible === false) continue;
       const gid = typeof n.data.groupId === "string" ? n.data.groupId : null;
       if (!gid) continue;
       const list = byGroup.get(gid);
@@ -1233,7 +1939,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
   // Minimap: fit content + current viewport into a fixed box (world → minimap).
   const MINIMAP_W = 176;
   const MINIMAP_H = 116;
-  const minimapNodes = nodes.filter(n => n.type !== "connector" && n.visible !== false);
+  const minimapNodes = nodes.filter(n => n.visible !== false);
   let mmBox: { x: number; y: number; width: number; height: number } | null = null;
   if (minimapNodes.length > 0) {
     const minX = Math.min(...minimapNodes.map(n => n.x));
@@ -1298,6 +2004,15 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     { type: "image", label: "Image", shortcut: "I", icon: <ImageIcon size={16} /> },
   ];
 
+  // Line / arrow / connector drawing tools (they stay armed after drawing).
+  const pathTools: { tool: PathDrawTool; label: string; shortcut: string; icon: React.ReactNode }[] = [
+    { tool: "arrow", label: "Arrow", shortcut: "A", icon: <ArrowRight size={16} /> },
+    { tool: "connector", label: "Connector", shortcut: "C", icon: <Link2 size={16} /> },
+    { tool: "curved", label: "Curved connector", shortcut: "S", icon: <Spline size={16} /> },
+    { tool: "elbow", label: "Elbow connector", shortcut: "E", icon: <Waypoints size={16} /> },
+    { tool: "freeform", label: "Freeform connector", shortcut: "P", icon: <PenLine size={16} /> },
+  ];
+
   const copySelection = () => setClipboardNodes(nodes.filter(n => selectedNodeIds.has(n.id)));
   const pasteClipboard = () => {
     if (clipboardNodes.length === 0) return;
@@ -1315,7 +2030,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
   const deleteSelection = () => {
     if (selectedNodeIds.size === 0) return;
     const ids = new Set(selectedNodeIds);
-    setNodes(prev => prev.filter(n => !ids.has(n.id)));
+    setNodes(prev => applyNodeDeletion(prev, ids));
     setSelectedNodeIds(new Set());
   };
 
@@ -1423,6 +2138,299 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
     }
   };
 
+  /** Attachment anchors revealed on hover/selection while a path tool is armed. */
+  const renderAttachDots = (node: CanvasNode) => {
+    if (!isPathDrawTool(activeTool) || isPathNode(node) || node.visible === false) return null;
+    if (hoveredShapeId !== node.id && !selectedNodeIds.has(node.id)) return null;
+    const size = ATTACH_DOT_SIZE / viewport.zoom;
+    return (
+      <div className="canvas-attach-dots" aria-hidden="true">
+        {SIDE_ANCHORS.map(side => {
+          const p = anchorToWorld(nodeBox(node), side.anchor, node.rotation);
+          return (
+            <span
+              key={side.name}
+              className="canvas-attach-dot"
+              style={{
+                left: p.x - node.x,
+                top: p.y - node.y,
+                width: size,
+                height: size,
+                marginLeft: -size / 2,
+                marginTop: -size / 2,
+              }}
+              title={`Draw a connector from the ${side.name} edge`}
+              onPointerDown={event => {
+                event.stopPropagation();
+                event.preventDefault();
+                beginDraw(event, p, { nodeId: node.id, anchor: side.anchor, position: p });
+              }}
+            />
+          );
+        })}
+      </div>
+    );
+  };
+
+  /** A line/connector node: geometry, arrowheads, handles and its label. */
+  const renderPathNode = (node: CanvasNode, resolved: ResolvedPath) => {
+    if (!resolved.ok) return null;
+    if ((node.visible === false || resolved.hidden) && !showHidden) return null;
+
+    const selected = selectedNodeIds.has(node.id);
+    const editable = selected && selectedNodeIds.size === 1 && !node.locked;
+    const { style, arrows, label } = resolved.data;
+    const stroke = style.stroke;
+    const zoom = viewport.zoom;
+    const dash = dashArray(style.lineType, style.strokeWidth, style.dashPattern);
+    const hitWidth = style.strokeWidth + 10 / zoom;
+    const handleSize = HANDLE_SIZE / zoom;
+    const handleHalf = handleSize / 2;
+    const segs = resolved.segments;
+    const first = segs.length > 0 ? segs[0] : null;
+    const lastSeg = segs.length > 0 ? segs[segs.length - 1] : null;
+    const startHead = first
+      ? arrowhead(arrows.start, resolved.start, first.kind === "line" ? first.to : first.c1, arrows.size)
+      : null;
+    const endHead = lastSeg
+      ? arrowhead(arrows.end, resolved.end, lastSeg.kind === "line" ? lastSeg.from : lastSeg.c2, arrows.size)
+      : null;
+
+    // Bezier control handles exist only for curved routing.
+    const chain = [resolved.start, ...resolved.waypoints, resolved.end];
+    const rotation = resolved.raw.rotation && resolved.raw.center ? resolved.raw.rotation : 0;
+    const controlHandles: { key: string; segIndex: number; which: number; point: Point; anchor: Point }[] = [];
+    if (resolved.data.routing === "curved") {
+      resolved.controlOffsets.forEach((pair, segIndex) => {
+        pair.forEach((offset, which) => {
+          const anchorPoint = chain[segIndex + which];
+          if (!anchorPoint) return;
+          const rotated = rotateVector(offset, rotation);
+          controlHandles.push({
+            key: `${segIndex}-${which}`,
+            segIndex,
+            which,
+            anchor: anchorPoint,
+            point: { x: anchorPoint.x + rotated.x, y: anchorPoint.y + rotated.y },
+          });
+        });
+      });
+    }
+
+    const labelPosition = label
+      ? { x: resolved.labelPoint.x + label.offsetX, y: resolved.labelPoint.y + label.offsetY }
+      : null;
+    const editingLabel = editingLabelId === node.id;
+
+    return (
+      <div
+        key={node.id}
+        className={`canvas-node canvas-node-path canvas-node-${node.type} ${selected ? "canvas-node-selected" : ""} ${draggingNodeId === node.id ? "canvas-node-dragging" : ""}`}
+        style={{ left: node.x, top: node.y, width: node.width, height: node.height }}
+        data-node-id={node.id}
+      >
+        <svg className="canvas-path-svg" aria-hidden="true">
+          <g transform={`translate(${-node.x} ${-node.y})`}>
+            {selected && (
+              <path
+                className="canvas-path-halo"
+                d={resolved.d}
+                fill="none"
+                stroke="var(--brand-primary, #6855C5)"
+                strokeWidth={style.strokeWidth + 6 / zoom}
+                strokeLinecap={style.lineCap}
+                strokeLinejoin="round"
+                strokeDasharray={dash ? dash.join(" ") : undefined}
+              />
+            )}
+            <path
+              className="canvas-path-line"
+              d={resolved.d}
+              fill="none"
+              stroke={stroke}
+              strokeWidth={style.strokeWidth}
+              strokeOpacity={style.opacity}
+              strokeLinecap={style.lineCap}
+              strokeLinejoin="round"
+              strokeDasharray={dash ? dash.join(" ") : undefined}
+            />
+            {startHead && (
+              <path
+                className={`canvas-path-arrow ${startHead.fill ? "canvas-path-arrow-filled" : ""}`}
+                d={startHead.d}
+                fill={startHead.fill ? stroke : "none"}
+                stroke={stroke}
+                strokeWidth={style.strokeWidth}
+                strokeOpacity={style.opacity}
+                strokeLinejoin="round"
+              />
+            )}
+            {endHead && (
+              <path
+                className={`canvas-path-arrow ${endHead.fill ? "canvas-path-arrow-filled" : ""}`}
+                d={endHead.d}
+                fill={endHead.fill ? stroke : "none"}
+                stroke={stroke}
+                strokeWidth={style.strokeWidth}
+                strokeOpacity={style.opacity}
+                strokeLinejoin="round"
+              />
+            )}
+            {/* Invisible, zoom-aware hit target for selecting and dragging. */}
+            <path
+              className="canvas-path-hit"
+              d={resolved.d}
+              fill="none"
+              stroke="transparent"
+              strokeWidth={hitWidth}
+              strokeLinecap="round"
+              onPointerDown={event => {
+                event.stopPropagation();
+                if (isPathDrawTool(activeTool)) {
+                  beginDraw(event, clientToWorld(event.clientX, event.clientY));
+                  return;
+                }
+                onNodePointerDown(event, node);
+              }}
+              onPointerMove={onNodePointerMove}
+              onPointerUp={endNodeDrag}
+              onPointerCancel={endNodeDrag}
+              onDoubleClick={event => event.stopPropagation()}
+            />
+            {editable && (
+              <>
+                {controlHandles.map(h => (
+                  <g key={h.key}>
+                    <line
+                      className="canvas-path-control-guide"
+                      x1={h.anchor.x}
+                      y1={h.anchor.y}
+                      x2={h.point.x}
+                      y2={h.point.y}
+                      strokeWidth={1 / zoom}
+                    />
+                    <circle
+                      className="canvas-path-handle canvas-path-handle-control"
+                      cx={h.point.x}
+                      cy={h.point.y}
+                      r={handleHalf * 0.75}
+                      onPointerDown={event => beginPathHandle(event, node, "control", h.segIndex * 2 + h.which, null)}
+                    />
+                  </g>
+                ))}
+                {resolved.waypoints.map((p, i) => (
+                  <circle
+                    key={`wp-${i}`}
+                    className="canvas-path-handle canvas-path-handle-waypoint"
+                    cx={p.x}
+                    cy={p.y}
+                    r={handleHalf}
+                    onPointerDown={event => beginPathHandle(event, node, "waypoint", i, null)}
+                    onDoubleClick={event => removeWaypointAt(event, node.id, i)}
+                  />
+                ))}
+                <circle
+                  className="canvas-path-handle canvas-path-handle-end"
+                  cx={resolved.start.x}
+                  cy={resolved.start.y}
+                  r={handleHalf}
+                  onPointerDown={event => beginPathHandle(event, node, "endpoint", 0, "source")}
+                />
+                <circle
+                  className="canvas-path-handle canvas-path-handle-end"
+                  cx={resolved.end.x}
+                  cy={resolved.end.y}
+                  r={handleHalf}
+                  onPointerDown={event => beginPathHandle(event, node, "endpoint", 1, "target")}
+                />
+              </>
+            )}
+          </g>
+        </svg>
+
+        {labelPosition && label && (
+          <div
+            className={`canvas-path-label ${selected ? "canvas-path-label-selected" : ""}`}
+            style={{
+              left: labelPosition.x - node.x,
+              top: labelPosition.y - node.y,
+            }}
+            onPointerDown={event => {
+              event.stopPropagation();
+              if (editingLabel) return;
+              beginPathHandle(event, node, "label", 0, null);
+            }}
+            onDoubleClick={event => {
+              event.stopPropagation();
+              beginLabelEdit(node);
+            }}
+          >
+            {editingLabel ? (
+              <input
+                className="canvas-path-label-input"
+                value={labelDraft}
+                autoFocus
+                onChange={event => setLabelDraft(event.target.value)}
+                onBlur={() => commitLabelEdit(node.id)}
+                onKeyDown={event => {
+                  if (event.key === "Enter") commitLabelEdit(node.id);
+                  if (event.key === "Escape") setEditingLabelId(null);
+                  event.stopPropagation();
+                }}
+                onPointerDown={event => event.stopPropagation()}
+                aria-label="Connector label"
+              />
+            ) : (
+              label.text
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  /** Live preview of the connector currently being drawn. */
+  const renderDrawPreview = () => {
+    const draw = drawPreview;
+    if (!draw) return null;
+    const pathPoints = [draw.startPoint, ...draw.points, draw.current];
+    const d = pathPoints.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`).join(" ");
+    const dash = dashArray("dashed", 2);
+    return (
+      <svg className="canvas-draw-preview" aria-hidden="true">
+        <path
+          d={d}
+          fill="none"
+          stroke="var(--brand-primary, #6855C5)"
+          strokeWidth={2}
+          strokeDasharray={dash ? dash.join(" ") : undefined}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        {draw.startAttach && (
+          <circle
+            cx={draw.startAttach.position.x}
+            cy={draw.startAttach.position.y}
+            r={HANDLE_SIZE / viewport.zoom / 2}
+            fill="#fff"
+            stroke="var(--brand-primary, #6855C5)"
+            strokeWidth={1.5 / viewport.zoom}
+          />
+        )}
+        {draw.target && (
+          <circle
+            cx={draw.target.position.x}
+            cy={draw.target.position.y}
+            r={HANDLE_SIZE / viewport.zoom / 2}
+            fill="#fff"
+            stroke="var(--brand-primary, #6855C5)"
+            strokeWidth={1.5 / viewport.zoom}
+          />
+        )}
+      </svg>
+    );
+  };
+
   return (
     <div className="canvas-shell">
       {/* Toolbar */}
@@ -1447,6 +2455,20 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
               title={`${tool.label} (${tool.shortcut})`}
               aria-label={tool.label}
               aria-pressed={activeTool === tool.type}
+            >
+              {tool.icon}
+            </button>
+          ))}
+          <span className="canvas-toolbar-sep" />
+          {pathTools.map(tool => (
+            <button
+              key={tool.tool}
+              type="button"
+              className={`canvas-tool canvas-tool-icon ${activeTool === tool.tool ? "canvas-tool-active" : ""}`}
+              onClick={() => setActiveTool(prev => (prev === tool.tool ? "select" : tool.tool))}
+              title={`${tool.label} (${tool.shortcut})`}
+              aria-label={tool.label}
+              aria-pressed={activeTool === tool.tool}
             >
               {tool.icon}
             </button>
@@ -1689,9 +2711,12 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
             />
           ))}
           {orderedNodes
-            .filter(node => node.type !== "connector")
             .filter(node => node.visible !== false || showHidden)
             .map(node => {
+              if (isPathNode(node)) {
+                const resolved = resolvedById.get(node.id) ?? resolvePath(node, nodeById);
+                return renderPathNode(node, resolved);
+              }
               const selected = selectedNodeIds.has(node.id);
               const hidden = node.visible === false;
               return (
@@ -1713,6 +2738,7 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
                   onDoubleClick={e => onNodeDoubleClick(e, node)}
                 >
                   {renderNodeBody(node)}
+                  {renderAttachDots(node)}
                   {node.locked && (
                     <span className="canvas-node-badge" title="Locked"><Lock size={12} /></span>
                   )}
@@ -1753,60 +2779,8 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
               );
             })}
 
-          {/* Connector arrows drawn between node edges, above the shapes. */}
-          <svg className="canvas-connectors" aria-hidden="true">
-            <defs>
-              <marker
-                id="canvas-connector-arrow"
-                viewBox="0 0 10 10"
-                refX="9"
-                refY="5"
-                markerWidth="7"
-                markerHeight="7"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569" />
-              </marker>
-            </defs>
-            {nodes
-              .filter(n => n.type === "connector")
-              .map(connector => {
-                if (!showHidden && connector.visible === false) return null;
-                const fromId = typeof connector.data.from === "string" ? connector.data.from : null;
-                const toId = typeof connector.data.to === "string" ? connector.data.to : null;
-                if (!fromId || !toId) return null;
-                const from = nodes.find(n => n.id === fromId);
-                const to = nodes.find(n => n.id === toId);
-                if (!from || !to) return null;
-                if (!showHidden && (from.visible === false || to.visible === false)) return null;
-                const start = edgeAnchor(from, to);
-                const end = edgeAnchor(to, from);
-                const selected = selectedNodeIds.has(connector.id);
-                return (
-                  <g key={connector.id} className={`canvas-connector ${selected ? "canvas-connector-selected" : ""}`}>
-                    <line
-                      className="canvas-connector-hit"
-                      x1={start.x}
-                      y1={start.y}
-                      x2={end.x}
-                      y2={end.y}
-                      onPointerDown={e => {
-                        e.stopPropagation();
-                        setSelectedNodeIds(new Set([connector.id]));
-                      }}
-                    />
-                    <line
-                      className="canvas-connector-line"
-                      x1={start.x}
-                      y1={start.y}
-                      x2={end.x}
-                      y2={end.y}
-                      markerEnd="url(#canvas-connector-arrow)"
-                    />
-                  </g>
-                );
-              })}
-          </svg>
+          {/* Live preview of a connector being drawn (world coordinates). */}
+          {renderDrawPreview()}
         </div>
 
         {/* Marquee lives in surface space (sibling of the transformed world). */}
@@ -1878,6 +2852,15 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
         )}
       </div>
 
+      {/* Contextual properties panel for the selected line/connector. */}
+      {singleSelected && isPathNode(singleSelected) && (
+        <ConnectorPanel
+          data={getConnectorData(singleSelected)}
+          onChange={edit => updateConnectorData(singleSelected.id, edit)}
+          onClose={() => setSelectedNodeIds(new Set())}
+        />
+      )}
+
       {notice && (
         <div className="canvas-notice" role="status">
           {notice}
@@ -1887,7 +2870,9 @@ export function InfiniteCanvas({ canvas, onUpdate }: Props) {
       <div className="canvas-hint">
         {activeTool === "select"
           ? "Drag background to pan · scroll to zoom · Shift+drag marquee · double-click note · Ctrl+G group · Alt bypasses snapping"
-          : `Click the canvas to place a ${NODE_TYPE_LABELS[activeTool].toLowerCase()} · Esc to cancel`}
+          : isPathDrawTool(activeTool)
+            ? `Drag to draw “${TOOL_LABELS[activeTool]}” · hover a shape to attach it · Esc to cancel`
+            : `Click the canvas to place “${TOOL_LABELS[activeTool]}” · Esc to cancel`}
       </div>
     </div>
   );

@@ -250,4 +250,158 @@
 }
 
 
+ /* ---- fullscreen mode ---- */
+.canvas-fullscreen {
+  position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+  width: 100%; height: 100%; border-radius: 0;
+  overflow: hidden;
+}
+.canvas-fullscreen .canvas-surface {
+  position: absolute; top: 0; left: 0; right: 0; bottom: 0;
+  width: 100%; height: 100%; border: none; border-radius: 0;
+  background: var(--bg-page, #f8fafc);
+}
+.canvas-fullscreen .canvas-toolbar,
+.canvas-fullscreen .canvas-hint,
+.canvas-fullscreen .canvas-notice {
+  display: none !important;
+}
+.canvas-fullscreen [aria-label="Enter fullscreen · Esc to exit"] {
+  display: none !important;
+}
+.canvas-fullscreen [aria-label="Exit fullscreen"] {
+  display: block !important; position: absolute; top: 10px; right: 10px;
+}
+
+/* ---- advanced lines, arrows & connectors ---- */
+.canvas-node-path {
+  display: block; padding: 0; border: none; box-shadow: none;
+  background: transparent; overflow: visible; pointer-events: none;
+}
+.canvas-node-path.canvas-node-selected,
+.canvas-node-path.canvas-node-selected:hover {
+  border-color: transparent; box-shadow: none;
+}
+.canvas-node-path.canvas-node-dragging { cursor: grabbing; }
+
+.canvas-path-svg {
+  position: absolute; left: 0; top: 0; width: 1px; height: 1px;
+  overflow: visible; pointer-events: none;
+}
+.canvas-path-line { pointer-events: none; }
+.canvas-path-halo { pointer-events: none; opacity: 0.35; }
+.canvas-path-arrow { pointer-events: none; }
+.canvas-path-hit { pointer-events: stroke; cursor: move; }
+.canvas-tool-armed .canvas-path-hit { cursor: crosshair; }
+
+.canvas-path-handle {
+  fill: #fff; stroke: var(--brand-primary, #6855C5);
+  stroke-width: 1.5px; vector-effect: non-scaling-stroke;
+  pointer-events: auto; cursor: grab; touch-action: none;
+}
+.canvas-path-handle:active { cursor: grabbing; }
+.canvas-path-handle-waypoint { fill: var(--brand-primary, #6855C5); }
+.canvas-path-handle-control {
+  fill: #fff; stroke: var(--brand-primary, #6855C5); cursor: move;
+}
+.canvas-path-control-guide {
+  stroke: var(--brand-primary, #6855C5);
+  stroke-dasharray: 3 3; opacity: 0.6; pointer-events: none;
+  vector-effect: non-scaling-stroke;
+}
+
+.canvas-attach-dots { position: absolute; inset: 0; pointer-events: none; }
+.canvas-attach-dot {
+  position: absolute; box-sizing: border-box; border-radius: 50%;
+  background: #fff; border: 1.5px solid var(--brand-primary, #6855C5);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.25);
+  pointer-events: auto; cursor: crosshair; touch-action: none;
+  transition: transform 0.12s ease;
+}
+.canvas-attach-dot:hover { transform: scale(1.25); }
+
+.canvas-draw-preview {
+  position: absolute; left: 0; top: 0; width: 1px; height: 1px;
+  overflow: visible; pointer-events: none; z-index: 5;
+}
+
+.canvas-path-label {
+  position: absolute; transform: translate(-50%, -50%);
+  max-width: 320px; padding: 2px 8px; border-radius: 6px;
+  background: #fff; border: 1px solid rgba(15, 23, 42, 0.16);
+  color: #0f172a; font-size: 12px; line-height: 1.4; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+  pointer-events: auto; cursor: grab; touch-action: none;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
+}
+.canvas-path-label:hover,
+.canvas-path-label-selected { border-color: var(--brand-primary, #6855C5); }
+.canvas-path-label-input {
+  border: none; outline: none; background: transparent; font: inherit;
+  color: inherit; width: 160px; padding: 0; cursor: text;
+}
+
+/* ---- connector properties panel ---- */
+.canvas-panel {
+  position: absolute; top: 56px; right: 12px; z-index: 20;
+  width: 236px; max-height: calc(100% - 84px); overflow-y: auto;
+  background: var(--bg-surface, #fff);
+  border: 1px solid var(--border-default, #e2e8f0);
+  border-radius: 12px; padding: 10px;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16);
+  font-size: 12px; color: var(--text-heading, #0f172a);
+}
+.canvas-panel-header {
+  display: flex; align-items: center; gap: 6px;
+  font-weight: 600; font-size: 13px; margin-bottom: 6px;
+}
+.canvas-panel-close {
+  margin-left: auto; display: grid; place-items: center;
+  width: 22px; height: 22px; border-radius: 6px;
+  border: none; background: transparent; color: var(--text-muted, #64748b); cursor: pointer;
+}
+.canvas-panel-close:hover { background: var(--bg-hover, #f1f5f9); color: var(--text-heading, #0f172a); }
+.canvas-panel-section { padding: 6px 0; border-top: 1px solid var(--border-default, #eef2f7); }
+.canvas-panel-title {
+  margin: 0 0 6px; font-size: 11px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted, #64748b);
+}
+.canvas-panel-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.canvas-panel-inline { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.canvas-panel-hint { color: var(--text-muted, #64748b); }
+.canvas-panel-chip {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  min-width: 28px; height: 26px; padding: 0 7px;
+  border: 1px solid var(--border-default, #e2e8f0); border-radius: 7px;
+  background: var(--bg-surface, #fff); color: inherit; cursor: pointer; font-size: 12px;
+}
+.canvas-panel-chip:hover { background: var(--bg-hover, #f1f5f9); }
+.canvas-panel-chip-active {
+  border-color: var(--brand-primary, #6855C5);
+  background: rgba(104, 85, 197, 0.12);
+  color: var(--brand-primary, #6855C5);
+}
+.canvas-panel-preview { display: block; width: 22px; color: currentColor; }
+.canvas-panel-swatches { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-bottom: 8px; }
+.canvas-panel-swatch {
+  width: 18px; height: 18px; border-radius: 50%; cursor: pointer;
+  border: 1px solid rgba(15, 23, 42, 0.2); padding: 0;
+}
+.canvas-panel-swatch-active { box-shadow: 0 0 0 2px var(--brand-primary, #6855C5); }
+.canvas-panel-color {
+  width: 24px; height: 22px; padding: 0; border: 1px solid var(--border-default, #e2e8f0);
+  border-radius: 6px; background: transparent; cursor: pointer;
+}
+.canvas-panel-field { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.canvas-panel-field > span { width: 52px; flex-shrink: 0; color: var(--text-muted, #64748b); }
+.canvas-panel-field input[type="range"] { flex: 1; min-width: 0; accent-color: var(--brand-primary, #6855C5); }
+.canvas-panel-field output { width: 40px; text-align: right; font-variant-numeric: tabular-nums; }
+.canvas-panel-field select,
+.canvas-panel-input {
+  flex: 1; min-width: 0; height: 26px; padding: 0 6px;
+  border: 1px solid var(--border-default, #e2e8f0); border-radius: 7px;
+  background: var(--bg-surface, #fff); color: inherit; font: inherit;
+}
+
+
 
