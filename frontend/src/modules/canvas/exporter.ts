@@ -8,6 +8,8 @@
  * images are drawn directly with the 2D context so the canvas document remains
  * the single source of truth and no server round-trip is required.
  */
+import { isPathNode, resolvePath, type ResolvedPath } from "./connectors";
+import { arrowhead, dashArray, type Arrowhead } from "./geometry";
 import { noteColorValue, type Canvas, type CanvasNode } from "./model";
 
 const EXPORT_PADDING = 48;
@@ -52,38 +54,40 @@ export function downloadCanvasJson(canvas: Canvas): void {
   );
 }
 
-function nodeCenter(node: CanvasNode): { x: number; y: number } {
-  return { x: node.x + node.width / 2, y: node.y + node.height / 2 };
-}
-
-/** Point where the ray from `from`'s centre toward `to`'s centre leaves the box. */
-function edgeAnchor(from: CanvasNode, to: CanvasNode): { x: number; y: number } {
-  const c = nodeCenter(from);
-  const t = nodeCenter(to);
-  const dx = t.x - c.x;
-  const dy = t.y - c.y;
-  if (dx === 0 && dy === 0) return c;
-  const halfW = Math.max(from.width, 1) / 2;
-  const halfH = Math.max(from.height, 1) / 2;
-  const scaleX = dx !== 0 ? halfW / Math.abs(dx) : Number.POSITIVE_INFINITY;
-  const scaleY = dy !== 0 ? halfH / Math.abs(dy) : Number.POSITIVE_INFINITY;
-  const scale = Math.min(scaleX, scaleY);
-  return { x: c.x + dx * scale, y: c.y + dy * scale };
-}
-
-function contentBounds(nodes: CanvasNode[]): Box | null {
-  const visible = nodes.filter(n => n.type !== "connector" && n.visible !== false);
+/**
+ * Export bounds. Path nodes contribute their *resolved* geometry (grown by
+ * stroke width and arrowhead size) so nothing is clipped at the edges.
+ */
+function contentBounds(nodes: CanvasNode[], byId: Map<string, CanvasNode>): Box | null {
+  const visible = nodes.filter(n => n.visible !== false);
   if (visible.length === 0) return null;
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
+  let count = 0;
   for (const n of visible) {
-    minX = Math.min(minX, n.x);
-    minY = Math.min(minY, n.y);
-    maxX = Math.max(maxX, n.x + n.width);
-    maxY = Math.max(maxY, n.y + n.height);
+    let box: Box;
+    if (isPathNode(n)) {
+      const resolved = resolvePath(n, byId);
+      if (!resolved.ok || resolved.hidden) continue;
+      const pad = resolved.data.arrows.size + resolved.data.style.strokeWidth;
+      box = {
+        x: resolved.bbox.x - pad,
+        y: resolved.bbox.y - pad,
+        width: resolved.bbox.width + pad * 2,
+        height: resolved.bbox.height + pad * 2,
+      };
+    } else {
+      box = { x: n.x, y: n.y, width: n.width, height: n.height };
+    }
+    count += 1;
+    minX = Math.min(minX, box.x);
+    minY = Math.min(minY, box.y);
+    maxX = Math.max(maxX, box.x + box.width);
+    maxY = Math.max(maxY, box.y + box.height);
   }
+  if (count === 0) return null;
   return { x: minX, y: minY, width: Math.max(maxX - minX, 1), height: Math.max(maxY - minY, 1) };
 }
 
@@ -183,44 +187,89 @@ function loadImage(src: string): Promise<HTMLImageElement | null> {
   });
 }
 
-function drawArrowHead(
+/** Stroke (and, when requested, fill) an arrowhead built by `arrowhead()`. */
+function paintArrowHead(
   ctx: CanvasRenderingContext2D,
-  fromX: number,
-  fromY: number,
-  toX: number,
-  toY: number,
-  size: number,
+  head: Arrowhead,
+  color: string,
+  lineWidth: number,
 ): void {
-  const angle = Math.atan2(toY - fromY, toX - fromX);
-  ctx.beginPath();
-  ctx.moveTo(toX, toY);
-  ctx.lineTo(toX - size * Math.cos(angle - Math.PI / 7), toY - size * Math.sin(angle - Math.PI / 7));
-  ctx.lineTo(toX - size * Math.cos(angle + Math.PI / 7), toY - size * Math.sin(angle + Math.PI / 7));
-  ctx.closePath();
-  ctx.fill();
+  const path = new Path2D(head.d);
+  if (head.fill) {
+    ctx.fillStyle = color;
+    ctx.fill(path);
+  }
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lineWidth;
+  ctx.lineJoin = "round";
+  ctx.stroke(path);
 }
 
-function drawConnectors(ctx: CanvasRenderingContext2D, nodes: CanvasNode[]): void {
+/**
+ * Draw a resolved line/connector node: stroke, dashes, arrowheads and label.
+ * `resolved.segments` are world coordinates (rotation already baked in), so
+ * the current context transform maps them straight to the export bitmap.
+ */
+function drawPathNode(ctx: CanvasRenderingContext2D, resolved: ResolvedPath): void {
+  const { style, arrows, label } = resolved.data;
+  const segs = resolved.segments;
+  if (segs.length === 0) return;
+
   ctx.save();
-  ctx.strokeStyle = "#475569";
-  ctx.fillStyle = "#475569";
-  ctx.lineWidth = 2;
-  ctx.lineCap = "round";
-  for (const connector of nodes) {
-    if (connector.type !== "connector" || connector.visible === false) continue;
-    const fromId = typeof connector.data.from === "string" ? connector.data.from : null;
-    const toId = typeof connector.data.to === "string" ? connector.data.to : null;
-    if (!fromId || !toId) continue;
-    const from = nodes.find(n => n.id === fromId);
-    const to = nodes.find(n => n.id === toId);
-    if (!from || !to || from.visible === false || to.visible === false) continue;
-    const start = edgeAnchor(from, to);
-    const end = edgeAnchor(to, from);
-    ctx.beginPath();
-    ctx.moveTo(start.x, start.y);
-    ctx.lineTo(end.x, end.y);
+  ctx.globalAlpha = style.opacity;
+  ctx.lineCap = style.lineCap;
+  ctx.lineJoin = "round";
+  ctx.lineWidth = style.strokeWidth;
+  ctx.strokeStyle = style.stroke;
+  ctx.setLineDash(dashArray(style.lineType, style.strokeWidth, style.dashPattern) ?? []);
+  ctx.beginPath();
+  for (const seg of segs) {
+    ctx.moveTo(seg.from.x, seg.from.y);
+    if (seg.kind === "line") {
+      ctx.lineTo(seg.to.x, seg.to.y);
+    } else {
+      ctx.bezierCurveTo(seg.c1.x, seg.c1.y, seg.c2.x, seg.c2.y, seg.to.x, seg.to.y);
+    }
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  const first = segs[0];
+  const last = segs[segs.length - 1];
+  const startHead = arrowhead(
+    arrows.start,
+    resolved.start,
+    first.kind === "line" ? first.to : first.c1,
+    arrows.size,
+  );
+  const endHead = arrowhead(
+    arrows.end,
+    resolved.end,
+    last.kind === "line" ? last.from : last.c2,
+    arrows.size,
+  );
+  if (startHead) paintArrowHead(ctx, startHead, style.stroke, style.strokeWidth);
+  if (endHead) paintArrowHead(ctx, endHead, style.stroke, style.strokeWidth);
+
+  if (label && label.text.trim()) {
+    ctx.globalAlpha = 1;
+    const lx = resolved.labelPoint.x + label.offsetX;
+    const ly = resolved.labelPoint.y + label.offsetY;
+    ctx.font = `500 12px ${FONT_STACK}`;
+    const boxWidth = ctx.measureText(label.text).width + 14;
+    const boxHeight = 20;
+    ctx.fillStyle = "#ffffff";
+    roundedRectPath(ctx, lx - boxWidth / 2, ly - boxHeight / 2, boxWidth, boxHeight, 6);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(15, 23, 42, 0.16)";
+    ctx.lineWidth = 1;
     ctx.stroke();
-    drawArrowHead(ctx, start.x, start.y, end.x, end.y, 11);
+    ctx.fillStyle = "#0f172a";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label.text, lx, ly);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
   }
   ctx.restore();
 }
@@ -297,9 +346,6 @@ function drawNode(
   }
 
   switch (node.type) {
-    case "connector":
-      ctx.restore();
-      return;
     case "image": {
       const image = images.get(node.id) ?? null;
       if (image) {
@@ -335,16 +381,6 @@ function drawNode(
         { x: x + 8, y: y + 8, width: width - 16, height: 24 },
         { fontSize: 12, fontWeight: 600, color: "#475569" },
       );
-      break;
-    }
-    case "line": {
-      ctx.strokeStyle = "#475569";
-      ctx.lineWidth = 2;
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.moveTo(x, y + height / 2);
-      ctx.lineTo(x + width, y + height / 2);
-      ctx.stroke();
       break;
     }
     case "text": {
@@ -402,8 +438,11 @@ function drawNode(
  * placeholders rather than aborting the export.
  */
 export async function downloadCanvasPng(canvas: Canvas): Promise<void> {
+  // Resolve against the *full* node set so attached endpoints land on their
+  // shapes even when an attached node itself is hidden.
+  const byId = new Map(canvas.nodes.map(n => [n.id, n]));
   const nodes = canvas.nodes.filter(n => n.visible !== false);
-  const bounds = contentBounds(nodes) ?? { x: 0, y: 0, width: 960, height: 600 };
+  const bounds = contentBounds(nodes, byId) ?? { x: 0, y: 0, width: 960, height: 600 };
   const bx = bounds.x - EXPORT_PADDING;
   const by = bounds.y - EXPORT_PADDING;
   const bw = Math.max(bounds.width + EXPORT_PADDING * 2, 320);
@@ -434,9 +473,16 @@ export async function downloadCanvasPng(canvas: Canvas): Promise<void> {
   ctx.scale(scale, scale);
   ctx.translate(-bx, -by);
 
-  drawConnectors(ctx, nodes);
   const ordered = [...nodes].sort((a, b) => a.z_index - b.z_index);
-  for (const node of ordered) drawNode(ctx, node, images);
+  for (const node of ordered) {
+    if (isPathNode(node)) {
+      const resolved = resolvePath(node, byId);
+      // Mirror the canvas: paths attached to hidden shapes stay hidden.
+      if (resolved.ok && !resolved.hidden) drawPathNode(ctx, resolved);
+      continue;
+    }
+    drawNode(ctx, node, images);
+  }
 
   ctx.restore();
 
